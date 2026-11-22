@@ -93,9 +93,9 @@ def test_register_merge_from_checked_rows(app_dir):
     assert "金額が違う" in set(reg["区分"])
     idx = [i for i, r in reg.iterrows() if r["AI品名"] in SAFETY_NAMES]
     assert len(idx) == 4
-    # 登録の種類は4つから選べる（二択だけではない）
+    # 登録の種類は5つから選べる（二択だけではない。2026-11-19 に「AIの金額が違う」を追加）
     kind = at.radio(key=f"reg_kind_sample_furui_{ci}")
-    assert len(kind.options) == 4 and kind.value.startswith("まとめて計上")
+    assert len(kind.options) == 5 and kind.value.startswith("まとめて計上")
 
     eid = _find_id(at, f"alias_editor_sample_furui_{ci}_0")
     _run_with(at, {eid: _check_rows(eid, idx)})

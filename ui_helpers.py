@@ -647,6 +647,8 @@ EXCLUDED_LABEL = '除外'               # AIが計上したが不要な項目（
 EXCLUDED_CATEGORY = 'AI項目の除外（不要）'
 EXCLUSION_REASONS = ['家の構造の違い', '地域・条例の違い', '仕様に含まない（オプション外）', '図面上は不要', 'その他']
 MERGE_LABEL = 'まとめ'                # 複数行の合計が相手側の1行（「まとめて計上」で登録した組）
+FIX_LABEL = 'AI要修正'                # 「金額が違う」行を「AIの金額が違う（実見積が正しい）」と登録したもの（2026-11-19 ご指摘）
+FIX_REASON_OPTIONS = ['数量拾いの差', '単価差', 'AIの過大計上', 'AIの計上漏れ', 'その他']   # 違いの種類（差異理由の分類と同じ語）
 NOTE_SCOPE_GLOBAL = '全案件共通'
 
 
@@ -747,6 +749,49 @@ def excluded_count(rows: list[dict]) -> int:
     return sum(1 for r in rows or [] if str(r.get('扱い') or '').startswith(EXCLUDED_LABEL))
 
 
+def fix_count(rows: list[dict]) -> int:
+    return sum(1 for r in rows or [] if str(r.get('扱い') or '').startswith(FIX_LABEL))
+
+
+def validate_fix_selection(selected_rows: list[dict]) -> tuple[str | None, list[dict]]:
+    """「AIの金額が違う（実見積の数量・単価が正しい）」として登録する行の入力チェック。「金額が違う」行だけが対象。"""
+    rows = [r for r in selected_rows or [] if isinstance(r, dict)]
+    if not rows:
+        return '登録する行にチェックを付けてください', []
+    bad = [r for r in rows if r.get('区分') != DETAIL_KIND_DIFF]
+    if bad:
+        return ('「金額が違う」行だけにチェックを付けてください（AIにしかない行は「不要」、'
+                '実績にしかない行は「同じ商品」か「この案件特有」で登録します）', [])
+    return None, rows
+
+
+def fix_note_label(note: dict, origin: str = '') -> str:
+    """扱い列の表示。例: AI要修正: 数量拾いの差（全案件） ／ 他案件の登録なら（全案件・登録元: ○○邸）"""
+    cat = _clean((note or {}).get('category')) or 'その他'
+    if (note or {}).get('scope') == 'project':
+        return f"{FIX_LABEL}: {cat}（この案件）"
+    if _clean(origin):
+        return f"{FIX_LABEL}: {cat}（全案件・登録元: {_clean(origin)}）"
+    return f"{FIX_LABEL}: {cat}（全案件）"
+
+
+def make_fix_note(category: Any, reason: Any, scope: str, row: dict, at: str) -> dict:
+    """「AIの金額が違う」の登録1件（差異理由と同じ辞書に fix フラグと両側の金額を足したもの）"""
+    cat = _clean(category) or 'その他'
+    ai_amt = int(_num_or_zero(row.get('AI金額')))
+    ac_amt = int(_num_or_zero(row.get('実績金額')))
+    return {
+        'category': cat,
+        'reason': _clean(reason) or f"{cat}（実見積の数量・単価が正しい）",
+        'scope': 'project' if scope == 'project' else 'global',
+        'fix': True,
+        'diff': ai_amt - ac_amt,
+        'ai_amount': ai_amt,
+        'actual_amount': ac_amt,
+        'updated_at': at,
+    }
+
+
 def validate_exclusion_selection(selected_rows: list[dict], reason: str) -> tuple[str | None, list[dict]]:
     """「不要（除外）」として登録する行の入力チェック。AIにしかない／金額が違う行が対象、理由は必須。"""
     rows = [r for r in selected_rows or [] if isinstance(r, dict)]
@@ -786,6 +831,7 @@ def detail_kind_counts(rows: list[dict]) -> dict[str, int]:
     counts[PROJECT_SPECIFIC_LABEL] = special_count(rows)
     counts[EXCLUDED_LABEL] = excluded_count(rows)
     counts[MERGE_LABEL] = sum(1 for r in rows or [] if str(r.get('扱い') or '').startswith(MERGE_LABEL))
+    counts[FIX_LABEL] = fix_count(rows)
     return counts
 
 
@@ -806,6 +852,9 @@ def detail_header(cat: dict, counts: dict[str, int]) -> str:
     merged = counts.get(MERGE_LABEL, 0)
     if merged:
         parts.append(f"{MERGE_LABEL} {merged}")
+    fixed = counts.get(FIX_LABEL, 0)
+    if fixed:
+        parts.append(f"{FIX_LABEL} {fixed}")
     return (f"{_clean(cat.get('name'))}　AI {ai:,}円 / 実績 {ac:,}円 / 差額 {ai - ac:+,}円　"
             f"｜ {'・'.join(parts)}")
 
@@ -1199,6 +1248,47 @@ def suggest_merge_candidates(item_diff: dict | None, exclude: set | None = None,
         uniq.append(c)
     uniq.sort(key=lambda c: (len(c['ai']) + len(c['actual'])))
     return uniq[:limit]
+
+
+def library_upsert(lib: dict | None, entries: list, today: str, max_entries: int = 20) -> dict:
+    """差異理由ライブラリへ蓄積した新しい辞書を返す（同一項目は新しいものを先頭に最大 max_entries 件）。
+
+    entries: [{'key','item','category','reason','property','diff','scope','fix','project_id'}]
+    同じ案件（property）の記録は置き換えるが、「AIの金額が違う」（fix）と普通の差異理由は別物として両方残す
+    （同じ品名の別の行に理由を書くと AI要修正 が黙って消えていた。2026-11-22 反証）。
+    """
+    out = dict(lib or {})
+    for e in entries or []:
+        rec = dict(out.get(e['key']) or {"item": e['item'], "entries": []})
+        rec['item'] = e['item']
+        is_fix = bool(e.get('fix'))
+        rec['entries'] = [x for x in rec.get('entries', [])
+                          if not (isinstance(x, dict) and x.get('property') == e['property']
+                                  and bool(x.get('fix')) == is_fix)]
+        new_entry = {
+            'property': e['property'],
+            'category': e['category'],
+            'reason': e['reason'],
+            'diff': e['diff'],
+            'scope': e.get('scope', 'global'),   # project=この案件特有（他案件の参考には出さない）
+            'date': today,
+        }
+        if is_fix:
+            new_entry['fix'] = True              # 「AIの金額が違う」の登録（弊社への修正依頼・他案件に AI要修正 と出す）
+        if e.get('project_id'):
+            new_entry['project_id'] = e['project_id']   # 同じ物件名の別プランと区別する（2026-11-22 反証）
+        rec['entries'] = [new_entry] + list(rec['entries'])
+        rec['entries'] = rec['entries'][:max_entries]
+        out[e['key']] = rec
+    return out
+
+
+def library_entry_is_own(entry: dict, project_id: str, property_name: str) -> bool:
+    """ライブラリの記録がこの案件自身のものか。project_id があればそれで、無ければ（旧記録）物件名で判定"""
+    e = entry or {}
+    if e.get('project_id'):
+        return e.get('project_id') == project_id
+    return e.get('property') == property_name
 
 
 def diff_library_remove(lib: dict | None, keys, property_name: str) -> dict:
@@ -1714,9 +1804,15 @@ def apply_note_table(notes: dict | None, rows: list | None, all_row_keys, now: s
         except (TypeError, ValueError):
             diff = 0
         new[key] = {'category': cat, 'reason': reason, 'scope': scope, 'diff': diff, 'updated_at': now}
+        # 「AIの金額が違う」として登録した行は、表から保存し直しても AI要修正 のまま（分類がAIの違いの種類のとき）
+        old_note = loaded.get(key) or loaded.get(_src) or {}
+        if isinstance(old_note, dict) and old_note.get('fix') and cat in FIX_REASON_OPTIONS:
+            new[key].update({'fix': True, 'ai_amount': old_note.get('ai_amount', 0),
+                             'actual_amount': old_note.get('actual_amount', 0)})
         if reason:
             entries.append({'key': note_library_key(key), 'item': _clean(r.get('品名')), 'category': cat,
-                            'reason': reason, 'diff': diff, 'scope': scope})
+                            'reason': reason, 'diff': diff, 'scope': scope,
+                            **({'fix': True} if new[key].get('fix') else {})})
     for lk, n in shown_legacy.items():
         if readers.get(lk, 0) <= n:
             new.pop(lk, None)

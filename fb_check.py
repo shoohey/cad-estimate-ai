@@ -48,14 +48,33 @@ def main():
     todo = [x for x in rows if show_all or x[1] in ("未対応", "着手中", "差し戻し")]
     if not todo:
         print("対応待ちはありません。")
-        return
-    print()
-    for ts, st, name, prop, body, note in todo:
-        print(f"[{st}] {ts} {name}様 / {prop}")
-        print(f"   {body[:140]}")
-        if note:
-            print(f"   メモ: {note[:100]}")
-    if not show_all:
+    else:
+        print()
+        for ts, st, name, prop, body, note in todo:
+            print(f"[{st}] {ts} {name}様 / {prop}")
+            print(f"   {body[:140]}")
+            if note:
+                print(f"   メモ: {note[:100]}")
+    # 実績比較で「AIの金額が違う」（全案件共通）として登録された修正依頼（差異理由ライブラリ・fix フラグ）
+    r2 = requests.get(f"{url}/rest/v1/app_store",
+                      params={"select": "value", "key": "eq.diff_reason_library"},
+                      headers={"apikey": key, "Authorization": f"Bearer {key}"}, timeout=20)
+    lib = ((r2.json() or [{}])[0].get("value") or {}) if r2.ok else {}
+    fixes = []
+    for lk, rec in lib.items():
+        for e in (rec.get("entries", []) if isinstance(rec, dict) else []):
+            if isinstance(e, dict) and e.get("fix") and e.get("scope", "global") != "project":
+                fixes.append((e.get("date", ""), lk, e.get("category", ""), e.get("reason", ""),
+                              e.get("property", ""), e.get("diff", 0)))
+    fixes.sort(reverse=True)
+    print(f"\nAI修正依頼（実績比較「AIの金額が違う」・全案件共通）: {len(fixes)}件")
+    for date, lk, cat, reason, prop, diff in fixes:
+        try:
+            diff_txt = f"{int(diff):+,}"
+        except (TypeError, ValueError):
+            diff_txt = str(diff)
+        print(f"  {date} [{cat}] {lk.replace('|', ' / ')}  差額(AI−実績) {diff_txt}  {reason}（登録元: {prop}）")
+    if not show_all and todo:
         print("\n→ 修正したらアプリの「フィードバック」タブで「高井対応済み」＋変更箇所を入力してください。")
 
 

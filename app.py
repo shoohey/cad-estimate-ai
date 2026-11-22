@@ -30,6 +30,10 @@ import pdf_estimate
 import hidden_items
 import excel_diff
 import html as _html
+from ui_helpers import (FIX_LABEL, FIX_REASON_OPTIONS, validate_fix_selection, fix_note_label,
+                        make_fix_note, library_upsert, library_entry_is_own)
+from andpad_grid import (GRID_COLUMNS, PASTE_COLUMNS, build_andpad_grid, paste_columns,
+                         paste_table_text, apply_grid_edits, edited_item_indexes)
 from ui_helpers import (proposal_number,
                         project_display_label, project_full_label, merge_proposal_edits,
                         parse_amount_jp, linked_order_price, FB_STATUSES, FB_STATUS_FIXED,
@@ -1044,15 +1048,26 @@ def apply_modifications(estimate: Estimate, mods: dict) -> Estimate:
     return estimate
 
 
+_NOTICE_BOX = None   # main() 冒頭に常設する通知枠（rerun を跨ぐメッセージ・クラウド警告の表示先）
+
+
+def _notice_target():
+    """通知の出し先。タブより前の要素数がメッセージの有無で変わると、Streamlit はタブ部品を作り直して
+    先頭の「案件一覧」に戻してしまう（2026-11-19 ご指摘「チェックを入れると一覧に戻される」）。
+    常設の枠に出してタブの位置を固定する。枠がまだ無いとき（main の前）は従来どおりその場に出す。"""
+    return _NOTICE_BOX if _NOTICE_BOX is not None else st
+
+
 def _flash(message: str, kind: str = "success"):
-    """st.rerun()を跨いで表示するメッセージを積む（main冒頭で表示・消費）"""
+    """st.rerun()を跨いで表示するメッセージを積む（main冒頭の通知枠で表示・消費）"""
     st.session_state.setdefault('_flash_msgs', []).append((kind, message))
 
 
 def _render_flash():
-    """フラッシュメッセージを表示して消去する"""
+    """フラッシュメッセージを通知枠に表示して消去する"""
+    tgt = _notice_target()
     for kind, message in st.session_state.pop('_flash_msgs', []):
-        getattr(st, kind, st.info)(message)
+        getattr(tgt, kind, tgt.info)(message)
 
 
 def _parse_amount_jp(text) -> float | None:
@@ -1465,7 +1480,8 @@ def _warn_cloud_error(exc: Exception):
     """
     st.session_state['_cloud_degraded'] = True
     st.session_state['_cloud_error_msg'] = str(exc)
-    st.warning(f"クラウド保存に接続できませんでした。変更はアプリ再起動時に失われる可能性があります。({exc})")
+    _notice_target().warning(
+        f"クラウド保存に接続できませんでした。変更はアプリ再起動時に失われる可能性があります。({exc})")
 
 
 def _cloud_ok() -> bool:
@@ -2157,19 +2173,23 @@ def _clean_pid(v) -> str:
 
 REG_KIND_MERGE = "まとめて計上（複数の行が実見積では1行）"
 REG_KIND_ALIAS = "同じ商品（名前の書き方が違うだけ）"
+REG_KIND_FIX = "AIの金額が違う（実見積の数量・単価が正しい）"
 REG_KIND_SPECIAL = "この案件特有（図面に表れない項目）"
 REG_KIND_EXCLUDE = "不要（AIが計上したが要らない）"
-REG_KINDS = [REG_KIND_MERGE, REG_KIND_ALIAS, REG_KIND_SPECIAL, REG_KIND_EXCLUDE]
+REG_KINDS = [REG_KIND_MERGE, REG_KIND_ALIAS, REG_KIND_FIX, REG_KIND_SPECIAL, REG_KIND_EXCLUDE]
 REG_KIND_CAPTIONS = {
     REG_KIND_MERGE: "AIの複数の行が、実見積では1行にまとめてある（例: 駐車場代・整地費用・基礎廻り養生シートを"
                     "安全対策費に含めている）。「金額が違う」行と「AIにしかない」行をチェック。逆向きも登録できます",
     REG_KIND_ALIAS: "「AIにしかない」1行と「実績にしかない」1行が同じもの",
+    REG_KIND_FIX: "「金額が違う」行をチェック。数量の拾い方・単価のどこが違うかを記録します。「全案件共通」で登録すると"
+                  "他の案件の同じ品名にも「AI要修正」と出て、弊社に修正依頼として届きます（AIの計算を直す材料になります）",
     REG_KIND_SPECIAL: "この物件だけの項目。他の案件の参考には出しません",
     REG_KIND_EXCLUDE: "「AIにしかない」「金額が違う」行のうち不要なもの。理由を選びます",
 }
 REG_KIND_PLACEHOLDERS = {
     REG_KIND_MERGE: "例: お客様に見せないため、安全対策費に含めて計上している",
     REG_KIND_ALIAS: "例: 同じ製品の型番違い",
+    REG_KIND_FIX: "例: 数量の拾い方は実績見積が正しい（外周長で拾う）",
     REG_KIND_SPECIAL: "例: 施主支給のため / 敷地条件で追加",
     REG_KIND_EXCLUDE: "例: 平屋のため2階分は不要",
 }
@@ -2404,23 +2424,9 @@ def update_diff_reason_library(entries: list):
     if not entries:
         return
     st.session_state.pop('_diff_lib', None)      # 他の担当者の登録を消さないよう、保存直前に読み直す
-    lib = dict(load_diff_reason_library())
-    for e in entries:
-        rec = lib.get(e['key']) or {"item": e['item'], "entries": []}
-        rec['item'] = e['item']
-        # 同じ案件・同じ理由の重複は置き換える
-        rec['entries'] = [x for x in rec['entries']
-                          if not (x.get('property') == e['property'])]
-        rec['entries'].insert(0, {
-            'property': e['property'],
-            'category': e['category'],
-            'reason': e['reason'],
-            'diff': e['diff'],
-            'scope': e.get('scope', 'global'),   # project=この案件特有（他案件の参考には出さない）
-            'date': now_jst().strftime('%Y-%m-%d'),
-        })
-        rec['entries'] = rec['entries'][:DIFF_LIBRARY_MAX_ENTRIES]
-        lib[e['key']] = rec
+    # 同じ案件の記録は置き換え、「AIの金額が違う」（fix）と普通の差異理由は両方残す（ui_helpers.library_upsert）
+    lib = library_upsert(load_diff_reason_library(), entries, now_jst().strftime('%Y-%m-%d'),
+                         max_entries=DIFF_LIBRARY_MAX_ENTRIES)
     st.session_state['_diff_lib'] = lib
     path = os.path.join(PROJECTS_DIR, "diff_reason_library.json")
     with open(path, 'w', encoding='utf-8') as f:
@@ -2774,6 +2780,8 @@ def _render_project_list_tab(projects: dict, restore_fn):
 
 
 def main():
+    global _NOTICE_BOX
+    _NOTICE_BOX = None   # 通知枠は見出しの直後に作る（下記）
     # 簡易アクセス制限（Secretsに APP_PASSCODE を設定した場合のみ有効）
     passcode = cloud_store._get_secret("APP_PASSCODE")
     if passcode and not st.session_state.get('_authed'):
@@ -2798,12 +2806,15 @@ def main():
 
     base_dir = os.path.dirname(os.path.abspath(__file__))
 
+    # 通知枠（常設）。メッセージの有無でタブより前の要素数が変わると、Streamlit がタブ部品を作り直して
+    # 先頭の「案件一覧」に戻ってしまう（2026-11-19 ご指摘）。常に1枠を置き、メッセージ・警告はこの中に出す
+    _NOTICE_BOX = st.container()
     # 直前の操作結果（rerunを跨いだ成功/警告メッセージ）を表示
     _render_flash()
 
     # クラウド接続障害時はセッション中ずっとバナーを表示する
     if st.session_state.get('_cloud_degraded'):
-        st.warning(
+        _NOTICE_BOX.warning(
             "クラウド保存に接続できないため、一時的にローカル保存で動作しています。"
             "この間の変更はアプリ再起動時に失われる可能性があります。"
             f"（{st.session_state.get('_cloud_error_msg', '')}）"
@@ -2978,7 +2989,7 @@ def main():
             st.caption("💾 データ保存: クラウド永続化 有効")
         else:
             st.caption("⚠️ データ保存: 一時保存（再起動で消える場合があります）")
-        st.caption("build 2026-11-13.1")
+        st.caption("build 2026-11-22.1")
 
     # 単価マスタ読み込み
     csv_path = os.path.join(base_dir, "tankamaster_updated.csv")
@@ -3066,13 +3077,14 @@ def main():
             _render_project_list_tab(projects, restore_project_to_session)
         return
 
-    # 案件バー表示
+    # 案件バー表示（案件が1件になって消えてもタブの位置がずれないよう、枠は常に置く。2026-11-19 ご指摘の対策と同じ）
+    project_bar = st.container()
     if len(st.session_state['projects']) > 1:
         badges = []
         for pid, pinfo in st.session_state['projects'].items():
             cls = "project-badge project-badge-active" if pid == st.session_state['current_project'] else "project-badge"
             badges.append(f'<span class="{cls}">{_html.escape(project_full_label(pinfo))}</span>')
-        st.markdown(f'<div class="project-bar">{"".join(badges)}</div>', unsafe_allow_html=True)
+        project_bar.markdown(f'<div class="project-bar">{"".join(badges)}</div>', unsafe_allow_html=True)
 
     # 設備マスターの反映（案件の設備選択で単価を上書き）
     equip_master = get_equipment_master(prices)
@@ -3404,9 +3416,9 @@ def main():
                         '削除': st.column_config.CheckboxColumn("削除", default=False),
                         '名称': st.column_config.TextColumn("名称", help="項目名を直接編集できます"),
                         '摘要': st.column_config.TextColumn("摘要", help="摘要を直接編集できます"),
-                        '数量': st.column_config.NumberColumn("数量", format="%.2f", min_value=0.0),
-                        '見積単価': st.column_config.NumberColumn("見積単価", min_value=0),
-                        '発注単価': st.column_config.NumberColumn("発注単価", min_value=0),
+                        '数量': st.column_config.NumberColumn("数量", format="localized", min_value=0.0),
+                        '見積単価': st.column_config.NumberColumn("見積単価", format="localized", min_value=0),
+                        '発注単価': st.column_config.NumberColumn("発注単価", format="localized", min_value=0),
                     },
                 )
 
@@ -3705,292 +3717,117 @@ def main():
 
     # ===== タブ3: ANDPAD材工分離 =====
     with tab3:
+        # 2026-11-19 ご指摘: 発注先別集計／工事種別別集計／明細一覧（編集可）に分けず1ページに。
+        # 発注先（■）の行の下に明細行、合計行と総合計、列ごとのコピー（合計行は含めない）、カンマ区切り、この画面で修正
         st.markdown("#### ANDPAD工務予算 ― 材工分離")
-        st.markdown("積算原価を材料費と施工費に分離し、発注先（細目工種）別に集計します。")
+        st.markdown("積算原価を材料費と施工費に分離し、発注先（細目工種）別に集計します。"
+                    "■ の行が発注先ごとの合計、その下が明細行です。明細行の発注先・材料費・施工費はこの表で直せます。")
 
-        # 集計方法の選択
-        view_mode = st.radio("表示モード",
-                              ["発注先別集計", "工事種別別集計", "明細一覧（編集可）"],
-                              horizontal=True)
+        am1, am2, am3 = st.columns(3, gap="medium")
+        am1.metric("発注総額", f"¥{andpad_budget.grand_total:,}")
+        am2.metric("材料費合計", f"¥{andpad_budget.total_material:,}")
+        am3.metric("施工費合計", f"¥{andpad_budget.total_labor:,}")
 
-        if view_mode == "発注先別集計":
-            by_vendor = andpad_budget.by_vendor()
+        show_details = st.toggle("明細行を開く（OFFにすると発注先の行だけ）", value=True, key="andpad_show_details")
+        grid_rows, grid_keys = build_andpad_grid(andpad_budget, show_details)
+        st.caption("■ の行（発注先の合計・総合計）は編集できません。明細行の発注先欄が空なら上の ■ の発注先のままです。"
+                   "別の発注先に移すときは発注先欄にその名前を入れ、「変更を適用」を押してください。")
+        edited_grid = st.data_editor(
+            pd.DataFrame(grid_rows, columns=GRID_COLUMNS),
+            key=f"andpad_editor_all_{int(show_details)}",
+            use_container_width=True, hide_index=True,
+            height=min(60 + 35 * len(grid_rows), 760),
+            disabled=['工事種別', '名称', '摘要', '数量', '単位', '合計金額'],
+            column_config={
+                '発注先': st.column_config.TextColumn('発注先（細目工種）', width='medium'),
+                '工事種別': st.column_config.TextColumn('工事種別', width='small'),
+                '名称': st.column_config.TextColumn('名称', width='medium'),
+                '摘要': st.column_config.TextColumn('摘要', width='medium'),
+                '数量': st.column_config.TextColumn('数量', width='small'),
+                '単位': st.column_config.TextColumn('単位', width='small'),
+                '合計金額': st.column_config.NumberColumn('合計金額', format='localized'),
+                '材料費': st.column_config.NumberColumn('材料費', format='localized'),
+                '施工費': st.column_config.NumberColumn('施工費', format='localized'),
+            },
+        )
+        ab1, ab2, ab3 = st.columns([1, 1, 2])
+        if ab1.button("変更を適用", key="andpad_apply_all", type="primary", disabled=not show_details):
+            edited_records = edited_grid.to_dict('records')
+            new_allocs_by_item = apply_grid_edits(edited_records, grid_keys, andpad_budget)
+            # 表で実際に変えた明細だけを対象にする（触っていない明細の保存済み修正を消さない）
+            touched_items = edited_item_indexes(edited_records, grid_rows, grid_keys)
+            # 元のANDPADデータ（修正前）と比較して差分のみ保存
+            orig_budget = convert_to_andpad(estimate)
+            orig_by_key = {it.stable_key: it for it in orig_budget.items}
+            for g_idx, cur_item in enumerate(andpad_budget.items):
+                if g_idx not in touched_items:
+                    continue
+                mod_key = cur_item.stable_key
+                orig_item = orig_by_key.get(mod_key)
+                if orig_item is None:
+                    continue
+                new_allocs = new_allocs_by_item.get(g_idx, [])
+                if not new_allocs:
+                    # 全て0にされた場合も明細は残す（金額0・元の区分を維持）
+                    base = orig_item.allocations[0] if orig_item.allocations else None
+                    new_allocs = [{'vendor': base.vendor if base else orig_item.vendor,
+                                   'kind': base.kind if base else '材', 'amount': 0, 'note': ''}]
+                # 金額0の配分は比較から除外（幽霊修正の防止）
+                orig_sig = sorted((a.vendor, a.kind, a.amount) for a in orig_item.allocations if a.amount != 0)
+                new_sig = sorted((a['vendor'], a['kind'], a['amount']) for a in new_allocs if a['amount'] != 0)
+                if new_sig != orig_sig:
+                    andpad_mods[mod_key] = {'allocs': new_allocs, 'item_name': orig_item.item_name,
+                                            'base_total': orig_item.total_cost}
+                else:
+                    andpad_mods.pop(mod_key, None)
+                andpad_mods.pop(str(g_idx), None)   # 旧・位置インデックスキーの残骸は掃除
+            for k in [k for k in list(st.session_state.keys()) if k.startswith("andpad_editor_")]:
+                del st.session_state[k]
+            _flash("材工分離の変更を適用しました。")
+            st.rerun()
+        if ab2.button("全ての修正をリセット", key="andpad_reset_all", type="secondary", disabled=not andpad_mods):
+            set_project_state('andpad_mods', {})
+            for k in [k for k in list(st.session_state.keys()) if k.startswith("andpad_editor_")]:
+                del st.session_state[k]
+            _flash("材工分離の修正を全てリセットしました。")
+            st.rerun()
+        if andpad_mods:
+            ab3.info(f"{len(andpad_mods)} 件の材工修正が適用されています。")
 
-            st.markdown(
-                '<div class="warning-box">発注先をクリックすると明細が開閉します。'
-                'ANDPADでの発注時は、下の「ANDPAD貼り付け用」から細目工種・金額をコピーしてください。'
-                '並び順は予実管理表（積算原価⇒工務予算振り分け方法）に合わせています。</div>',
-                unsafe_allow_html=True,
-            )
+        with st.expander("ANDPAD貼り付け用（列ごとにコピー・合計行は含みません）", expanded=False):
+            st.caption("各枠の右上のコピーボタンで列ごとにコピーできます。上の表に合わせて、明細行を開いていれば明細行、"
+                       "畳んでいれば発注先の行が対象です。■ の合計行・総合計は含みません"
+                       "（ANDPADの数値欄に貼るため金額はカンマ無し）。")
+            paste_cols = paste_columns(grid_rows, grid_keys)
+            pc = st.columns([2.2, 2.2, 1, 1, 1])
+            for col, cname in zip(pc, PASTE_COLUMNS):
+                col.markdown(f"**{cname}**")
+                col.code("\n".join(paste_cols[cname]), language=None)
+            st.markdown("**表ごとコピー（タブ区切り／Excel・ANDPADへそのまま貼付）**")
+            st.code(paste_table_text(paste_cols), language=None)
 
-            # ANDPADの発注画面へ列ごとに貼り付けられるようにする
-            with st.expander("ANDPAD貼り付け用（列ごとにコピー）", expanded=True):
-                st.caption(
-                    "各枠の右上のコピーボタンで列ごとにまとめてコピーできます。"
-                    "ANDPADの該当列にそのまま貼り付けてください（並び順は下の一覧と同じです）。")
-                paste_c1, paste_c2, paste_c3, paste_c4 = st.columns([2.2, 1, 1, 1])
-                vendors = list(by_vendor.keys())
-                paste_c1.markdown("**細目工種（発注先）**")
-                paste_c1.code("\n".join(vendors), language=None)
-                paste_c2.markdown("**合計金額**")
-                paste_c2.code("\n".join(str(by_vendor[v]['total']) for v in vendors), language=None)
-                paste_c3.markdown("**材料費**")
-                paste_c3.code("\n".join(str(by_vendor[v]['material']) for v in vendors), language=None)
-                paste_c4.markdown("**施工費**")
-                paste_c4.code("\n".join(str(by_vendor[v]['labor']) for v in vendors), language=None)
-                st.markdown("**表ごとコピー（タブ区切り／Excel・ANDPADへそのまま貼付）**")
-                st.code(
-                    "細目工種\t材料費\t施工費\t合計\n" + "\n".join(
-                        f"{v}\t{by_vendor[v]['material']}\t{by_vendor[v]['labor']}\t{by_vendor[v]['total']}"
-                        for v in vendors),
-                    language=None)
-            st.markdown("")
-
-            for vendor, data in by_vendor.items():
-                exp_label = (
-                    f"{vendor}　—　材料: ¥{data['material']:,} / "
-                    f"施工: ¥{data['labor']:,} / 合計: ¥{data['total']:,}"
-                    f"（{len(data['details'])}件）"
-                )
-                with st.expander(exp_label, expanded=False):
-                    detail_rows = []
-                    for item, alloc in data['details']:
-                        summary = item.summary
-                        if len(item.allocations) > 1 and alloc.note:
-                            summary = (f"{summary}　※{alloc.note}"
-                                       if summary else f"※{alloc.note}")
-                        detail_rows.append({
-                            "工事種別": item.work_category,
-                            "名称": item.item_name,
-                            "摘要": summary,
-                            "数量": item.quantity,
-                            "単位": item.unit,
-                            "材料費": alloc.amount if alloc.kind == '材' else 0,
-                            "施工費": alloc.amount if alloc.kind == '工' else 0,
-                            "金額": alloc.amount,
-                        })
-                    df_detail = pd.DataFrame(detail_rows)
-                    st.dataframe(
-                        df_detail.style.format({
-                            "数量": "{:,.2f}",
-                            "材料費": "¥{:,.0f}",
-                            "施工費": "¥{:,.0f}",
-                            "金額": "¥{:,.0f}",
-                        }),
-                        use_container_width=True,
-                        hide_index=True,
-                    )
-
-        elif view_mode == "工事種別別集計":
+        with st.expander("工事種別ごとの集計", expanded=False):
             by_cat = andpad_budget.by_work_category()
             cat_summary = []
             for cat_name, data in by_cat.items():
                 material_ratio = data['material'] / data['total'] * 100 if data['total'] > 0 else 0
-                cat_summary.append({
-                    "工事種別": cat_name,
-                    "材料費": data['material'],
-                    "施工費": data['labor'],
-                    "合計": data['total'],
-                    "材料比率": f"{material_ratio:.1f}%",
-                })
-
-            df_cat = pd.DataFrame(cat_summary)
+                cat_summary.append({"工事種別": cat_name, "材料費": data['material'], "施工費": data['labor'],
+                                    "合計": data['total'], "材料比率": f"{material_ratio:.1f}%"})
             st.dataframe(
-                df_cat.style.format({
-                    "材料費": "¥{:,.0f}",
-                    "施工費": "¥{:,.0f}",
-                    "合計": "¥{:,.0f}",
-                }),
-                use_container_width=True,
-                hide_index=True,
-                height=600,
-            )
-
-        else:  # 明細一覧（編集可）
-            st.markdown(
-                '<div class="warning-box">材工分離した明細は発注先ごとに1行ずつ表示されます'
-                '（例: 材料費→建材、施工費→大工手間）。発注先・材料費・施工費を編集し、'
-                '「変更を適用」ボタンを押してください。'
-                '施工費の行の発注先を変えると、その発注先の集計に加算されます。</div>',
-                unsafe_allow_html=True,
-            )
-            st.markdown("")
-
-            # 工事種別でグルーピングして表示
-            cat_items = {}  # cat_name -> [(global_idx, item)]
-            for g_idx, item in enumerate(andpad_budget.items):
-                cat_name = item.work_category
-                if cat_name not in cat_items:
-                    cat_items[cat_name] = []
-                cat_items[cat_name].append((g_idx, item))
-
-            for cat_name, items_list in cat_items.items():
-                cat_material = sum(it.material_cost for _, it in items_list)
-                cat_labor = sum(it.labor_cost for _, it in items_list)
-                cat_total = sum(it.total_cost for _, it in items_list)
-                mod_count = sum(1 for g_idx, it in items_list
-                                if it.stable_key in andpad_mods or str(g_idx) in andpad_mods)
-                mod_badge = f"  [{mod_count}件修正中]" if mod_count > 0 else ""
-
-                exp_label = (
-                    f"{cat_name}　—　"
-                    f"材料: ¥{cat_material:,} / 施工: ¥{cat_labor:,} / 計: ¥{cat_total:,}"
-                    f"{mod_badge}"
-                )
-
-                with st.expander(exp_label, expanded=False):
-                    # 配分（材工分離後）単位で1行ずつ
-                    edit_rows = []
-                    row_keys = []  # (g_idx, alloc_idx, kind, note)
-                    for g_idx, item in items_list:
-                        multi = len(item.allocations) > 1
-                        for a_idx, alloc in enumerate(item.allocations):
-                            summary = item.summary
-                            if multi and alloc.note:
-                                summary = (f"{summary}　※{alloc.note}"
-                                           if summary else f"※{alloc.note}")
-                            edit_rows.append({
-                                '発注先': alloc.vendor,
-                                '名称': item.item_name,
-                                '摘要': summary,
-                                '数量': item.quantity,
-                                '単位': item.unit,
-                                '材料費': alloc.amount if alloc.kind == '材' else 0,
-                                '施工費': alloc.amount if alloc.kind == '工' else 0,
-                            })
-                            row_keys.append((g_idx, a_idx, alloc.kind, alloc.note))
-
-                    df_edit = pd.DataFrame(edit_rows)
-                    edited = st.data_editor(
-                        df_edit,
-                        key=f"andpad_editor_{cat_name}",
-                        use_container_width=True,
-                        disabled=['名称', '摘要', '数量', '単位'],
-                        column_config={
-                            '発注先': st.column_config.TextColumn('発注先', width='medium'),
-                            '名称': st.column_config.TextColumn('名称', width='medium'),
-                            '摘要': st.column_config.TextColumn('摘要', width='medium'),
-                            '数量': st.column_config.NumberColumn('数量', format="%.2f"),
-                            '単位': st.column_config.TextColumn('単位', width='small'),
-                            '材料費': st.column_config.NumberColumn('材料費', format="¥%d"),
-                            '施工費': st.column_config.NumberColumn('施工費', format="¥%d"),
-                        },
-                        hide_index=True,
-                    )
-
-                    a_col1, a_col2 = st.columns([1, 1])
-                    with a_col1:
-                        if st.button("変更を適用", key=f"andpad_apply_{cat_name}", type="primary"):
-                            # 編集結果から明細ごとの配分リストを再構築
-                            new_allocs_by_item = {}  # g_idx -> [alloc dict]
-                            for row_i, (g_idx, a_idx, kind, note) in enumerate(row_keys):
-                                raw_vendor = edited.iloc[row_i]['発注先']
-                                raw_mat = edited.iloc[row_i]['材料費']
-                                raw_lab = edited.iloc[row_i]['施工費']
-                                vendor = ('' if pd.isna(raw_vendor)
-                                          else str(raw_vendor).strip())
-                                if not vendor:
-                                    vendor = andpad_budget.items[g_idx].vendor
-                                mat = 0 if pd.isna(raw_mat) else int(raw_mat)
-                                lab = 0 if pd.isna(raw_lab) else int(raw_lab)
-                                allocs = new_allocs_by_item.setdefault(g_idx, [])
-                                if mat != 0:
-                                    allocs.append({'vendor': vendor, 'kind': '材',
-                                                   'amount': mat,
-                                                   'note': note if kind == '材' else ''})
-                                if lab != 0:
-                                    allocs.append({'vendor': vendor, 'kind': '工',
-                                                   'amount': lab,
-                                                   'note': note if kind == '工' else ''})
-
-                            # 元のANDPADデータ（修正前）と比較して差分のみ保存
-                            orig_budget = convert_to_andpad(estimate)
-                            orig_by_key = {it.stable_key: it
-                                           for it in orig_budget.items}
-                            for g_idx, cur_item in items_list:
-                                mod_key = cur_item.stable_key
-                                orig_item = orig_by_key.get(mod_key)
-                                if orig_item is None:
-                                    continue
-                                new_allocs = new_allocs_by_item.get(g_idx, [])
-                                if not new_allocs:
-                                    # 全て0にされた場合も明細は残す（金額0・元の区分を維持）
-                                    base = (orig_item.allocations[0]
-                                            if orig_item.allocations else None)
-                                    new_allocs = [{
-                                        'vendor': base.vendor if base else orig_item.vendor,
-                                        'kind': base.kind if base else '材',
-                                        'amount': 0, 'note': '',
-                                    }]
-                                # 金額0の配分は比較から除外（幽霊修正の防止）
-                                orig_sig = sorted((a.vendor, a.kind, a.amount)
-                                                  for a in orig_item.allocations
-                                                  if a.amount != 0)
-                                new_sig = sorted((a['vendor'], a['kind'], a['amount'])
-                                                 for a in new_allocs
-                                                 if a['amount'] != 0)
-                                if new_sig != orig_sig:
-                                    andpad_mods[mod_key] = {
-                                        'allocs': new_allocs,
-                                        'item_name': orig_item.item_name,
-                                        'base_total': orig_item.total_cost,
-                                    }
-                                else:
-                                    andpad_mods.pop(mod_key, None)
-                                # 旧・位置インデックスキーの残骸は掃除
-                                andpad_mods.pop(str(g_idx), None)
-                            st.rerun()
-                    with a_col2:
-                        if st.button("この工事のリセット", key=f"andpad_reset_{cat_name}", type="secondary"):
-                            for g_idx, cur_item in items_list:
-                                andpad_mods.pop(cur_item.stable_key, None)
-                                andpad_mods.pop(str(g_idx), None)
-                            key = f"andpad_editor_{cat_name}"
-                            if key in st.session_state:
-                                del st.session_state[key]
-                            st.rerun()
-
-        # 材工比率サマリ
-        st.markdown("")
-        st.markdown("#### 材工比率")
-        col1, col2, col3 = st.columns(3, gap="medium")
-        with col1:
-            st.metric("材料費合計", f"¥{andpad_budget.total_material:,}")
-        with col2:
-            st.metric("施工費合計", f"¥{andpad_budget.total_labor:,}")
-        with col3:
-            st.metric("発注総額", f"¥{andpad_budget.grand_total:,}")
-
-        ratio_data = pd.DataFrame({
-            '区分': ['材料費', '施工費'],
-            '金額': [andpad_budget.total_material, andpad_budget.total_labor],
-        })
-        st.bar_chart(ratio_data.set_index('区分'), height=300)
+                pd.DataFrame(cat_summary).style.format({"材料費": "¥{:,.0f}", "施工費": "¥{:,.0f}", "合計": "¥{:,.0f}"}),
+                use_container_width=True, hide_index=True)
 
         # ANDPAD CSV ダウンロード
         st.markdown("")
-        st.markdown("#### ANDPAD用CSVダウンロード")
-        andpad_dl_col1, andpad_dl_col2 = st.columns([2, 2])
-        with andpad_dl_col1:
-            andpad_csv_dl = create_andpad_csv(andpad_budget)
-            file_label_andpad = f"{owner_name}様邸" if owner_name else "概算"
-            st.download_button(
-                label="ANDPAD工務予算（CSV）をダウンロード",
-                data=andpad_csv_dl,
-                file_name=f"{file_label_andpad}_ANDPAD工務予算.csv",
-                mime="text/csv",
-                type="primary",
-                use_container_width=True,
-            )
-        with andpad_dl_col2:
-            if andpad_mods:
-                st.info(f"{len(andpad_mods)} 件の材工修正が適用されています。")
-                if st.button("全材工修正をリセット", type="secondary"):
-                    set_project_state('andpad_mods', {})
-                    keys_to_clear = [k for k in list(st.session_state.keys()) if k.startswith("andpad_editor_")]
-                    for k in keys_to_clear:
-                        del st.session_state[k]
-                    st.rerun()
+        andpad_csv_dl = create_andpad_csv(andpad_budget)
+        file_label_andpad = f"{owner_name}様邸" if owner_name else "概算"
+        st.download_button(
+            label="ANDPAD工務予算（CSV）をダウンロード",
+            data=andpad_csv_dl,
+            file_name=f"{file_label_andpad}_ANDPAD工務予算.csv",
+            mime="text/csv",
+            type="primary",
+        )
 
     # ===== タブ4: CADデータ確認 =====
     with tab4:
@@ -4213,10 +4050,28 @@ def main():
                     return [f'background-color: {bg}' if bg else '' for _ in row]
 
                 proj_notes = load_project_diff_notes(current_pid)
+                fix_lib = load_diff_reason_library()
 
                 def _special_names_of(cat_name: str) -> dict:
-                    """この種別で登録済みの扱い {品名: ラベル}（案件特有／除外: 理由）"""
+                    """この種別で登録済みの扱い {品名: ラベル}（案件特有／除外: 理由／AI要修正）。
+
+                    他の案件で「全案件共通」として登録した「AIの金額が違う」も、ライブラリ（品名だけのキー）から拾って
+                    同じ品名に「AI要修正（登録元: ○○邸）」と出す（2026-11-19 ご指摘: 全案件に渡って直したい）。
+                    この案件自身の登録が後から上書きする。
+                    """
                     out = {}
+                    for lk, rec in fix_lib.items():
+                        if not isinstance(rec, dict):
+                            continue
+                        kc, kn, _ks = parse_special_note_key(lk)
+                        if kc != cat_name or not kn:
+                            continue
+                        # 自案件の登録は proj_notes 側で付ける。同じ物件名の別プランは別案件として扱う（project_id で判定）
+                        ents = [e for e in rec.get('entries', [])
+                                if isinstance(e, dict) and e.get('fix') and e.get('scope', 'global') != 'project'
+                                and not library_entry_is_own(e, current_pid, alias_prop_name)]
+                        if ents:
+                            out[kn] = fix_note_label(ents[0], ents[0].get('property', ''))
                     for k, v in proj_notes.items():
                         if not isinstance(v, dict):
                             continue
@@ -4227,6 +4082,8 @@ def main():
                             label = PROJECT_SPECIFIC_LABEL
                         elif v.get('category') == EXCLUDED_CATEGORY:
                             label = f"{EXCLUDED_LABEL}: {str(v.get('reason') or '').split('：')[0][:20]}"
+                        elif v.get('fix'):
+                            label = fix_note_label(v)
                         else:
                             continue
                         out[(kn, ks) if is_summary_note_key(k) else kn] = label
@@ -4279,7 +4136,13 @@ def main():
                                     reg_df, hide_index=True, use_container_width=True,
                                     key=f"alias_editor_{current_pid}_{ci}_{reg_gen}",
                                     disabled=list(reg_cols),
-                                    column_config={'選択': st.column_config.CheckboxColumn('選択', width='small')})
+                                    column_config={
+                                        '選択': st.column_config.CheckboxColumn('選択', width='small'),
+                                        # 金額はカンマ区切りで（2026-11-19 ご指摘）
+                                        'AI金額': st.column_config.NumberColumn('AI金額', format='localized'),
+                                        '実績金額': st.column_config.NumberColumn('実績金額', format='localized'),
+                                        '差額(AI−実績)': st.column_config.NumberColumn('差額(AI−実績)', format='localized'),
+                                    })
                                 selected = [r for r in edited_reg.to_dict('records') if r.get('選択')]
                                 reg_kind = st.radio(
                                     "実見積での扱い（登録の種類）", REG_KINDS, key=f"reg_kind_{current_pid}_{ci}",
@@ -4294,6 +4157,12 @@ def main():
                                 reg_note = rk2.text_input(
                                     "補足・どう処理しているか（任意）", key=f"reg_note_{current_pid}_{ci}_{reg_gen}",
                                     placeholder=REG_KIND_PLACEHOLDERS[reg_kind])
+                                fix_cat = ''
+                                if reg_kind == REG_KIND_FIX:
+                                    fix_cat = st.selectbox(
+                                        "違いの種類", FIX_REASON_OPTIONS, key=f"fix_cat_{current_pid}_{ci}",
+                                        help="AIのどこが違うか。全案件共通で登録すると、他の案件の同じ品名にも"
+                                             "「AI要修正」と出て、弊社に修正依頼として届きます")
                                 ex_reason = ''
                                 if reg_kind == REG_KIND_EXCLUDE:
                                     ex_reason = st.selectbox("不要の理由", EXCLUSION_REASONS,
@@ -4356,6 +4225,46 @@ def main():
                                                     + (f" 補足: {entry['note']}" if entry['note'] else ''))
                                                 _flash(f"「{entry['ai_name']}」と「{entry['actual_name']}」を同じ商品として"
                                                        f"登録しました（{ALIAS_SCOPE_LABEL[scope]}）。")
+                                            st.session_state[f'_reg_gen_{ci}'] = reg_gen + 1
+                                            st.rerun()
+                                    elif reg_kind == REG_KIND_FIX:
+                                        # 「金額が違う」行の食い違いを、全案件共通／この案件のみ で記録する（2026-11-19 ご指摘）。
+                                        # 差異理由と同じ辞書に fix フラグ付きで入れ、全案件共通はライブラリ経由で他案件にも出す
+                                        err, rows_sel = validate_fix_selection(selected)
+                                        if err:
+                                            st.error(err)
+                                        else:
+                                            scope = ('project' if scope_label.startswith("この案件") else 'global')
+                                            stamp = now_jst().strftime('%Y-%m-%d %H:%M')
+                                            new_notes = dict(proj_notes)
+                                            lib_entries = []
+                                            for r in rows_sel:
+                                                new_notes = split_legacy_for_rows(new_notes, cd['name'], r, detail_rows)
+                                                nm, sm = detail_row_note_target(r)
+                                                key = special_note_key(cd['name'], nm, sm)
+                                                new_notes[key] = make_fix_note(fix_cat, reg_note, scope, r, stamp)
+                                                lib_entries.append({
+                                                    'key': note_library_key(key), 'item': nm,
+                                                    'category': new_notes[key]['category'],
+                                                    'reason': new_notes[key]['reason'],
+                                                    'property': alias_prop_name, 'diff': new_notes[key]['diff'],
+                                                    'scope': scope, 'fix': True, 'project_id': current_pid})
+                                            save_project_diff_notes(current_pid, new_notes)
+                                            # 「この案件のみ」はライブラリに入れない（差異の理由の保存と同じ扱い。2026-11-22 反証）
+                                            if scope != 'project':
+                                                update_diff_reason_library(lib_entries)
+                                            scope_txt = 'この案件のみ' if scope == 'project' else '全案件共通'
+                                            cat_txt = new_notes[key]['category']
+                                            append_project_changelog(
+                                                current_pid, '実績取込',
+                                                f"AIの金額が違うとして登録: " + " / ".join(e['item'] for e in lib_entries)
+                                                + f"（{cat_txt}・{scope_txt}）"
+                                                + (f" 補足: {reg_note.strip()}" if reg_note.strip() else ''))
+                                            if scope == 'project':
+                                                _flash(f"{len(rows_sel)}件を「AIの金額が違う」（{cat_txt}・この案件のみ）として登録しました。")
+                                            else:
+                                                _flash(f"{len(rows_sel)}件を「AIの金額が違う」（{cat_txt}・全案件共通）として登録しました。"
+                                                       "他の案件の同じ品名にも「AI要修正」と表示され、弊社へ修正依頼として届きます。")
                                             st.session_state[f'_reg_gen_{ci}'] = reg_gen + 1
                                             st.rerun()
                                     elif reg_kind == REG_KIND_SPECIAL:
@@ -4634,6 +4543,36 @@ def main():
                             _flash("「まとめて計上」の登録を解除しました。")
                             st.rerun()
 
+                # ===== 登録済みの「AIの金額が違う」一覧（全案件共通は他案件の登録も見える） =====
+                # 全案件共通はライブラリ（他案件の登録も含む）、この案件のみ はこの案件の辞書から数える
+                fix_rows = []
+                for lk, rec in fix_lib.items():
+                    if not isinstance(rec, dict):
+                        continue
+                    kc_f, kn_f, _ = parse_special_note_key(lk)
+                    for e in rec.get('entries', []):
+                        if not (isinstance(e, dict) and e.get('fix')) or e.get('scope', 'global') == 'project':
+                            continue
+                        fix_rows.append({'工事種別': kc_f, '品名': kn_f, '違いの種類': e.get('category', ''),
+                                         '補足': e.get('reason', ''), '適用範囲': '全案件共通',
+                                         '登録元': e.get('property', ''), '登録日': e.get('date', '')})
+                for k_f, v_f in proj_notes.items():
+                    if isinstance(v_f, dict) and v_f.get('fix') and v_f.get('scope') == 'project':
+                        kc_f, kn_f, _ = parse_special_note_key(k_f)
+                        fix_rows.append({'工事種別': kc_f, '品名': kn_f, '違いの種類': v_f.get('category', ''),
+                                         '補足': v_f.get('reason', ''), '適用範囲': 'この案件のみ',
+                                         '登録元': alias_prop_name, '登録日': str(v_f.get('updated_at', ''))[:10]})
+                n_fix_global = sum(1 for r in fix_rows if r['適用範囲'] == '全案件共通')
+                with st.expander(f"登録済みの「AIの金額が違う」（全案件共通 {n_fix_global}件・"
+                                 f"この案件のみ {len(fix_rows) - n_fix_global}件）"):
+                    if not fix_rows:
+                        st.caption("まだ登録がありません。各工事種別を開き、「金額が違う」行にチェックして"
+                                   "「AIの金額が違う」で登録できます。")
+                    else:
+                        st.caption("全案件共通の登録は、他の案件の同じ品名にも「AI要修正」と出て、弊社に修正依頼として届きます。"
+                                   "取り下げるときは、下の「差異の理由」の表でその行の分類と理由を空にして保存してください。")
+                        st.dataframe(pd.DataFrame(fix_rows), use_container_width=True, hide_index=True)
+
                 # ===== 差異の理由を記入して学習させる =====
                 st.markdown("")
                 st.markdown("##### 差異の理由を記入（学習データになります）")
@@ -4718,9 +4657,9 @@ def main():
                                 '差異の理由（なぜ金額が違うか）', width='large'),
                             '過去の理由（参考）': st.column_config.TextColumn(
                                 '過去の理由（参考）', width='medium'),
-                            'AI金額': st.column_config.NumberColumn('AI金額', format='%d'),
-                            '実績金額': st.column_config.NumberColumn('実績金額', format='%d'),
-                            '差額': st.column_config.NumberColumn('差額(AI−実績)', format='%d'),
+                            'AI金額': st.column_config.NumberColumn('AI金額', format='localized'),
+                            '実績金額': st.column_config.NumberColumn('実績金額', format='localized'),
+                            '差額': st.column_config.NumberColumn('差額(AI−実績)', format='localized'),
                             '_key': None,
                         },
                         disabled=['工事種別', '区分', '品名', '摘要', 'AI数量', '実績数量',
@@ -4733,7 +4672,7 @@ def main():
                         new_notes, raw_entries = apply_note_table(
                             notes, edited.to_dict('records'), [r['_key'] for r in note_rows],
                             now_jst().strftime('%Y-%m-%d %H:%M'))
-                        lib_entries = [{**e, 'property': prop_name} for e in raw_entries]
+                        lib_entries = [{**e, 'property': prop_name, 'project_id': current_pid} for e in raw_entries]
                         save_project_diff_notes(current_pid, new_notes)
                         # 理由を消した行・「この案件のみ」に変えた行は、他案件の参考（ライブラリ）からも外す
                         withdrawn_proj = withdrawn_note_keys(notes, new_notes)
@@ -4943,7 +4882,7 @@ def main():
                             '変更の種類': st.column_config.SelectboxColumn(
                                 '変更の種類', options=list(ctype_label.values()), width='small'),
                             '金額(円)': st.column_config.NumberColumn(
-                                '金額(円)', min_value=0, step=100, format='%d',
+                                '金額(円)', min_value=0, step=100, format='localized',
                                 help="単価変更・仕様変更・追加の金額。増減額（差額 +85,000円 など）は空欄のまま反映すると今の単価に足し引きします"),
                             '数量': st.column_config.NumberColumn(
                                 '数量', min_value=0.0, step=0.01, format='%g', help="数量変更の数量（小数可）"),
