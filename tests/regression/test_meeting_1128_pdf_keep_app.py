@@ -39,6 +39,8 @@ def _fresh(app_dir):
     data.pop('pdf_estimate', None)
     with open(_p(app_dir, "sample_furui_data.json"), "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
+    if os.path.exists(_p(app_dir, "sample_furui_pdf.json")):
+        os.remove(_p(app_dir, "sample_furui_pdf.json"))
     yield
 
 
@@ -53,7 +55,8 @@ def _metric(at, label):
 
 
 def _saved(app_dir):
-    with open(_p(app_dir, "sample_furui_data.json"), encoding="utf-8") as f:
+    """PDF見積（検証）の保存先（2026-11-29: 案件データとは別の記録 {案件}_pdf.json）"""
+    with open(_p(app_dir, "sample_furui_pdf.json"), encoding="utf-8") as f:
         return f.read()
 
 

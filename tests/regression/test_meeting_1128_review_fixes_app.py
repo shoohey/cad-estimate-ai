@@ -44,6 +44,8 @@ def _fresh(app_dir):
     data.pop('pdf_estimate', None)
     with open(_p(app_dir, "sample_furui_data.json"), "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
+    if os.path.exists(_p(app_dir, "sample_furui_pdf.json")):
+        os.remove(_p(app_dir, "sample_furui_pdf.json"))
     yield
     with open(orig_path, encoding="utf-8") as f:
         raw = f.read()
@@ -56,6 +58,15 @@ def _ok(at):
 
 
 def _saved(app_dir):
+    """PDF見積（検証）の保存先（2026-11-29: 案件データとは別の記録 {案件}_pdf.json）"""
+    path = _p(app_dir, "sample_furui_pdf.json")
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _saved_data(app_dir):
     with open(_p(app_dir, "sample_furui_data.json"), encoding="utf-8") as f:
         return json.load(f)
 
@@ -83,10 +94,13 @@ def test_other_open_screen_keeps_saved_pdf_reading(app_dir):
     reopened = _boot(app_dir)
     assert reopened.session_state["proj_sample_furui_pdf_extracted"]["file"] == "検証図面.pdf"
     assert reopened.session_state["proj_sample_furui_pdf_estimate"]["est"].categories
-    # 開いたままの画面にも、別の画面で読み取った結果が出る（古い状態のまま上書きしない）
+    # 開いたままの画面は、何度操作しても保存を上書きしない。
+    # 2026-11-29 仕様変更（反証2回目）: 保存分を開いたままの画面に取り込むと、入力欄の古い値で書き戻していたため、
+    # 取り込みはやめた。開いたままの画面には、開き直すと新しい読み取りが出る（上の reopened）
     stale.run()
     _ok(stale)
-    assert (stale.session_state["proj_sample_furui_pdf_extracted"] or {}).get("file") == "検証図面.pdf"
+    assert _saved(app_dir)['pdf_extracted']['file'] == "検証図面.pdf"
+    assert not stale.session_state["proj_sample_furui_pdf_extracted"]
 
 
 def test_own_change_still_overwrites(app_dir):
@@ -112,11 +126,16 @@ def test_own_change_still_overwrites(app_dir):
 
 
 # ---------------------------------------------------------------- 2. 形の崩れた保存データ
-def _write_saved(app_dir, extra):
-    data = _saved(app_dir)
-    data.update(extra)
-    with open(_p(app_dir, "sample_furui_data.json"), "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False)
+def _write_saved(app_dir, extra, where):
+    """崩れたPDFの状態を書く。where="data": build .1 の保存先（案件データの中）／"pdf": 今の保存先"""
+    if where == "data":
+        data = _saved_data(app_dir)
+        data.update(extra)
+        with open(_p(app_dir, "sample_furui_data.json"), "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+    else:
+        with open(_p(app_dir, "sample_furui_pdf.json"), "w", encoding="utf-8") as f:
+            json.dump(extra, f, ensure_ascii=False)
 
 
 @pytest.mark.parametrize("bad", [
@@ -128,8 +147,9 @@ def _write_saved(app_dir, extra):
         {"parent_no": 1, "child_no": 1, "name": "足場", "quantity": "2", "estimate_price": "1000",
          "estimate_amount": "2000", "order_amount": None}]}]}}},
 ], ids=["item_str", "category_str", "no_file", "raw_str", "numbers_as_text"])
-def test_corrupt_saved_pdf_state_does_not_break_app(app_dir, bad):
-    _write_saved(app_dir, bad)
+@pytest.mark.parametrize("where", ["data", "pdf"])
+def test_corrupt_saved_pdf_state_does_not_break_app(app_dir, bad, where):
+    _write_saved(app_dir, bad, where)
     at = AppTest.from_file(os.path.join(app_dir, "app.py"), default_timeout=180)
     at.secrets = {"_apptest_isolated": "1"}
     at.run()

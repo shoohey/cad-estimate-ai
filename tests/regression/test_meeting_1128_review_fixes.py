@@ -70,8 +70,10 @@ class _SseResp:
         self._lines = lines
         self.text = "\n".join(lines)
 
-    def iter_lines(self, decode_unicode=False, **kw):
-        yield from self._lines
+    def iter_content(self, chunk_size=None, decode_unicode=False):
+        data = ("\n".join(self._lines) + ("\n" if self._lines else "")).encode("utf-8")
+        for i in range(0, len(data), 64):
+            yield data[i:i + 64]
 
     def json(self):
         raise ValueError("stream")

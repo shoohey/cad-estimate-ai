@@ -215,13 +215,38 @@ def _usage_summary(resp_body: dict, requested_model: str) -> dict:
             "input_tokens": sum(p[1] for p in parts), "output_tokens": sum(p[2] for p in parts), "cost_jpy": cost}
 
 
+def _sse_lines(resp: Any):
+    """応答を1行ずつ返す。SSE の行の区切りは改行だけ。
+
+    requests の iter_lines は str.splitlines で割るため、本文の U+2028 / U+2029 / U+0085 でも行が割れ、
+    その行の JSON が読めずに本文が捨てられていた（2026-11-29 反証）。バイト列のまま改行で割り、行ごとに UTF-8 で読む
+    """
+    buf = b""
+    for chunk in resp.iter_content(chunk_size=None):
+        if not chunk:
+            continue
+        buf += chunk
+        if b"\n" not in chunk:
+            continue
+        *lines, buf = buf.split(b"\n")
+        for line in lines:
+            yield line.rstrip(b"\r").decode("utf-8", errors="replace")
+    if buf:
+        yield buf.rstrip(b"\r").decode("utf-8", errors="replace")
+
+
+def _merge_usage(dst: dict, src: Any) -> None:
+    """usage を足し込む。null の項目は無視する（入力トークン数が0で上書きされないように）"""
+    if isinstance(src, dict):
+        dst.update({k: v for k, v in src.items() if v is not None})
+
+
 def _read_event_stream(resp: Any, acc: dict, deadline: float, total_sec: int) -> None:
     """text/event-stream の応答を読み、まとめて返す応答と同じ形（model/content/stop_reason/usage）を acc に作る"""
-    resp.encoding = "utf-8"
     blocks: dict[int, dict] = {}
     finished = False
     try:
-        for line in resp.iter_lines(decode_unicode=True):
+        for line in _sse_lines(resp):
             if time.monotonic() > deadline:
                 raise AIClientError(
                     f"AI解析がタイムアウトしました（合計{total_sec}秒）。図面のページを分けるか、時間をおいて再試行してください。")
@@ -235,7 +260,8 @@ def _read_event_stream(resp: Any, acc: dict, deadline: float, total_sec: int) ->
             if kind == "message_start":
                 msg = ev.get("message") or {}
                 acc["model"] = msg.get("model") or acc.get("model")
-                acc["usage"] = dict(msg.get("usage") or {})
+                acc["usage"] = {}
+                _merge_usage(acc["usage"], msg.get("usage"))
             elif kind == "content_block_start":
                 blocks[int(ev.get("index") or 0)] = dict(ev.get("content_block") or {})
             elif kind == "content_block_delta":
@@ -249,7 +275,7 @@ def _read_event_stream(resp: Any, acc: dict, deadline: float, total_sec: int) ->
                     acc["stop_reason"] = delta.get("stop_reason")
                 if delta.get("stop_details"):
                     acc["stop_details"] = delta["stop_details"]
-                acc.setdefault("usage", {}).update(ev.get("usage") or {})
+                _merge_usage(acc.setdefault("usage", {}), ev.get("usage"))
             elif kind == "message_stop":
                 finished = True
                 break
