@@ -1726,29 +1726,35 @@ def save_project_data(proj_id: str, data: dict):
             _warn_cloud_error(exc)
 
 
-def save_pdf_state(proj_id: str, payload: dict):
+def save_pdf_state(proj_id: str, payload: dict) -> bool:
     """PDF見積（検証）の読み取り結果と概算を保存する（ローカル＋クラウド）。
 
     案件データ（毎回の自動保存）とは別の記録にし、その画面でPDFの状態を変えたときだけ書く。
     同じ案件を開いたままの別の画面の自動保存で、料金をかけた読み取りが消えないようにするため（2026-11-29 反証）。
+    戻り値: クラウドに書けたら True（クラウドを使っていない環境も True）。書けなければ False（次の保存でもう一度書く）
     """
     path = os.path.join(PROJECTS_DIR, f"{proj_id}_pdf.json")
     with open(path, 'w', encoding='utf-8') as f:
         json.dump(payload, f, ensure_ascii=False)
-    if _cloud_ok():
-        try:
-            cloud_store.put(f"proj:{proj_id}:pdf", payload)
-        except cloud_store.CloudStoreError as exc:
-            _warn_cloud_error(exc)
+    if not cloud_store.enabled():
+        return True
+    if not _cloud_ok():
+        return False
+    try:
+        cloud_store.put(f"proj:{proj_id}:pdf", payload)
+        return True
+    except cloud_store.CloudStoreError as exc:
+        _warn_cloud_error(exc)
+        return False
 
 
-def load_pdf_state(proj_id: str) -> dict | None:
-    """PDF見積（検証）の記録を読む（クラウド優先・ローカルフォールバック）。記録が無ければ None"""
+def _load_pdf_state_with_source(proj_id: str) -> tuple:
+    """PDF見積（検証）の記録と、読んだ場所（'cloud' / 'local' / None）"""
     if _cloud_ok():
         try:
             val = cloud_store.get(f"proj:{proj_id}:pdf")
             if isinstance(val, dict):
-                return val
+                return val, 'cloud'
         except cloud_store.CloudStoreError as exc:
             _warn_cloud_error(exc)
     path = os.path.join(PROJECTS_DIR, f"{proj_id}_pdf.json")
@@ -1757,9 +1763,14 @@ def load_pdf_state(proj_id: str) -> dict | None:
             with open(path, 'r', encoding='utf-8') as f:
                 val = json.load(f)
         except (OSError, ValueError):
-            return None
-        return val if isinstance(val, dict) else None
-    return None
+            return None, None
+        return (val, 'local') if isinstance(val, dict) else (None, None)
+    return None, None
+
+
+def load_pdf_state(proj_id: str) -> dict | None:
+    """PDF見積（検証）の記録を読む（クラウド優先・ローカルフォールバック）。記録が無ければ None"""
+    return _load_pdf_state_with_source(proj_id)[0]
 
 
 def load_project_data(proj_id: str) -> dict:
@@ -2869,17 +2880,21 @@ def persist_project_mods():
     equipment = get_project_state('equipment')
     if equipment:
         data['equipment'] = equipment
-    save_project_data(proj_id, data)
     # PDF見積（検証）の読み取り結果と概算も残す。画面の中だけに持っていたため、閉じると消えていた
     # （2026-11-28 定例「作成した見積書が画面を閉じると消える」）。
     # 案件データとは別の記録にし、この画面で変えたときだけ書く。開いたままの別の画面の自動保存で、
-    # 料金をかけた読み取りが消えたり、別の画面で直した値が戻ったりしないようにする（2026-11-29 反証2回）
+    # 料金をかけた読み取りが消えたり、別の画面で直した値が戻ったりしないようにする（2026-11-29 反証2回）。
+    # 案件データより先に書く: クラウドに書けなければ以降のクラウド書き込みが止まり、
+    # build .1 の案件データの中の分（旧キー）がクラウドから先に消えることがない（反証3回目）
     sig_key = f"_pdf_sig_{proj_id}"
     pdf_payload = _pdf_state_payload(proj_id)
     pdf_sig = _pdf_state_sig(pdf_payload)
-    if st.session_state.get(sig_key) != pdf_sig:
-        save_pdf_state(proj_id, pdf_payload)
-        st.session_state[sig_key] = pdf_sig
+    if sig_key not in st.session_state and not pdf_payload:
+        pass   # この画面で開いていない案件（サンプルの再読込・同名CADの取り込み直し）の空の状態では書かない
+    elif st.session_state.get(sig_key) != pdf_sig:
+        if save_pdf_state(proj_id, pdf_payload):
+            st.session_state[sig_key] = pdf_sig
+    save_project_data(proj_id, data)
 
     # 手動修正の変更履歴（前回rerun時とのmods差分を記録）
     if 'mods' in data:
@@ -2953,9 +2968,7 @@ def duplicate_project(src_pid: str, projects: dict, plan_name: str) -> str:
 
     # 修正データ（mods・設備選択など）をそのままコピー
     save_project_data(new_pid, _convert_sets(load_project_data(src_pid)))
-    src_pdf = load_pdf_state(src_pid)
-    if src_pdf:
-        save_pdf_state(new_pid, src_pdf)
+    save_pdf_state(new_pid, load_pdf_state(src_pid) or {})
     # CADファイルをコピー
     cad_bytes = None
     src_path = os.path.join(PROJECTS_DIR, f"{src_pid}.txt")
@@ -3014,14 +3027,21 @@ def restore_project_to_session(proj_id: str):
             st.session_state[f"proj_{proj_id}_{opt_key}"] = data[opt_key]
     if 'equipment' in data:
         st.session_state[f"proj_{proj_id}_equipment"] = data['equipment']
-    pdf_state = load_pdf_state(proj_id)
+    pdf_state, pdf_src = _load_pdf_state_with_source(proj_id)
     legacy_pdf = {k: data[k] for k in _PDF_STATE_KEYS if k in data}
     if pdf_state is None and legacy_pdf:
-        # build 2026-11-29.1 は案件データの中に保存していた。読み込み、次の保存で別の記録に移す
+        # build 2026-11-29.1 は案件データの中に保存していた。開いた時点で1回だけ別の記録に移す
+        # （次の保存まで待つと、何もしていない画面が他の画面の新しい読み取りを上書きしていた。反証3回目）
         _hydrate_pdf_state(proj_id, legacy_pdf)
-        st.session_state[f"_pdf_sig_{proj_id}"] = None
+        push_pdf = True
     else:
         _hydrate_pdf_state(proj_id, pdf_state or {})
+        # クラウドに書けずローカルにだけある記録は、クラウドが使えるうちに書き直す（再起動で消えないように）
+        push_pdf = pdf_src == 'local' and _cloud_ok()
+    if push_pdf:
+        payload = _pdf_state_payload(proj_id)
+        if not save_pdf_state(proj_id, payload):
+            st.session_state[f"_pdf_sig_{proj_id}"] = None   # 書けなかった: 次の保存でもう一度書く
     # CADデータ復元
     cad = load_cad_for_project(proj_id)
     if cad:
@@ -3369,7 +3389,7 @@ def main():
             st.caption("💾 データ保存: クラウド永続化 有効")
         else:
             st.caption("⚠️ データ保存: 一時保存（再起動で消える場合があります）")
-        st.caption("build 2026-11-29.2")
+        st.caption("build 2026-11-29.3")
 
     # 単価マスタ読み込み
     csv_path = os.path.join(base_dir, "tankamaster_updated.csv")
