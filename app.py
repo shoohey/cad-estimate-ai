@@ -1304,23 +1304,19 @@ def andpad_key_estimate_ref(estimate_base: Estimate, mods: dict, stable_key: str
     return None
 
 
-def set_estimate_order_total(estimate_base: Estimate, mods: dict, stable_key: str, new_total: int,
-                             prior_change: dict | None = None) -> tuple[int, str, dict] | None:
+def set_estimate_order_total(estimate_base: Estimate, mods: dict, stable_key: str, new_total: int) -> tuple[int, str] | None:
     """見積の明細の原価（発注金額）を new_total に合わせ、見積単価は今の粗利率のまま連動させる。
 
-    ANDPAD「明細を分ける」で合計を変えたとき用（2026-11-28）。
-    戻り値は (直した後の発注金額, 変更内容, 戻すための記録) か None。
-    記録は「分ける前に戻す」で見積も戻すのに使う（revert_estimate_change）。前回の記録 prior_change が
-    今の値のままなら、その「変える前」を引き継ぐ（何度変えても、戻すと分ける前の見積に戻る）。
+    ANDPAD「明細を分ける」で合計を変えたとき用（2026-11-28）。戻り値は (直した後の発注金額, 変更内容) か None。
+    見積の修正としてふつうに残る（「分ける前に戻す」では戻さない。分け方は ANDPAD の並び順のキーで保存しており、
+    明細の削除・名称変更でキーがずれると、見積を戻す記録が別の明細に付いてしまうため。2026-11-28 反証3回目）。
     """
     ref = andpad_key_estimate_ref(estimate_base, mods, stable_key)
     if ref is None:
         return None
     kind, key, src = ref
-    had = {}
     if kind == 'override':
         ov = dict(mods.get('overrides', {}).get(key) or {})
-        had = {'override': bool(ov)}
         qty = float(ov.get('quantity', src.quantity) or 0)
         old_est = ov.get('estimate_price', src.estimate_price)
         old_ord = ov.get('order_price', src.order_price)
@@ -1328,17 +1324,10 @@ def set_estimate_order_total(estimate_base: Estimate, mods: dict, stable_key: st
     else:
         qty = float(src.get('quantity') or 0)
         old_est, old_ord, name = src.get('estimate_price'), src.get('order_price'), src.get('name', '')
-    prev = {'estimate_price': int(old_est or 0), 'order_price': int(old_ord or 0)}
     if qty <= 0:
         return None
     new_ord = int(round(int(new_total) / qty))
     new_est = linked_estimate_price(old_est, old_ord, new_ord)
-    if (isinstance(prior_change, dict) and prior_change.get('kind') == kind
-            and str(prior_change.get('key')) == str(key)
-            and (prior_change.get('set') or {}) == prev):
-        # 前回「合計を変えた」ままなら、その「変える前」を引き継ぐ（戻すと分ける前の見積に戻る）
-        prev = dict(prior_change.get('prev') or prev)
-        had = dict(prior_change.get('had') or had)
     if kind == 'override':
         ov.setdefault('quantity', src.quantity)
         ov['order_price'] = new_ord
@@ -1349,52 +1338,7 @@ def set_estimate_order_total(estimate_base: Estimate, mods: dict, stable_key: st
         src['estimate_price'] = new_est
     desc = (f"{name}: 原価 {int(old_ord or 0):,}円 → {new_ord:,}円"
             f"（見積単価 {int(old_est or 0):,}円 → {new_est:,}円）")
-    change = {'kind': kind, 'key': key, 'name': name, 'prev': prev, 'had': had, 'qty': qty,
-              'set': {'estimate_price': int(new_est), 'order_price': int(new_ord)}}
-    return int(qty * new_ord), desc, change
-
-
-def revert_estimate_change(mods: dict, change: dict | None) -> str:
-    """set_estimate_order_total で変えた見積単価・原価だけを元に戻す（数量・名称・摘要などあとで直した内容は残す）。
-
-    戻り値: 'reverted'（戻した）／'changed'（単価・原価がその後ほかで変わっているので戻さない）／''（記録なし）
-    """
-    if not isinstance(change, dict) or change.get('kind') not in ('override', 'new'):
-        return ''
-    setv = change.get('set') or {}
-    prev = change.get('prev') or {}
-
-    def _same(d):
-        return (int(d.get('order_price') or 0) == setv.get('order_price')
-                and int(d.get('estimate_price') or 0) == setv.get('estimate_price'))
-
-    if change['kind'] == 'override':
-        overrides = mods.get('overrides') or {}
-        cur = overrides.get(change.get('key'))
-        if not cur or not _same(cur):
-            return 'changed'
-        had = change.get('had') or {}
-        # 修正データは数量・見積単価・原価がそろっている必要がある（apply_modifications）ので、単価と原価を書き戻す
-        cur['estimate_price'] = int(prev.get('estimate_price') or 0)
-        cur['order_price'] = int(prev.get('order_price') or 0)
-        # 分けるときに作った修正で、その後ほかを直していなければ修正ごと外す（「修正済み」の印も消える）
-        if (had.get('override') is False and set(cur) <= {'quantity', 'estimate_price', 'order_price'}
-                and abs(float(cur.get('quantity', 0) or 0) - float(change.get('qty', -1))) < 1e-9):
-            overrides.pop(change['key'], None)
-        return 'reverted'
-    items = mods.get('new_items') or []
-    try:
-        j = int(change.get('key'))
-    except (TypeError, ValueError):
-        j = -1
-    # 追加行は前の行を削除すると番号が繰り上がるので、名前と金額で探す（記録した番号を優先）
-    order = ([j] if 0 <= j < len(items) else []) + [i for i in range(len(items)) if i != j]
-    for i in order:
-        if items[i].get('name', '') == change.get('name', '') and _same(items[i]):
-            items[i]['order_price'] = int(prev.get('order_price') or 0)
-            items[i]['estimate_price'] = int(prev.get('estimate_price') or 0)
-            return 'reverted'
-    return 'changed'
+    return int(qty * new_ord), desc
 
 
 def mods_log_snapshot(mods: dict) -> str:
@@ -3231,7 +3175,7 @@ def main():
             st.caption("💾 データ保存: クラウド永続化 有効")
         else:
             st.caption("⚠️ データ保存: 一時保存（再起動で消える場合があります）")
-        st.caption("build 2026-11-28.1")
+        st.caption("build 2026-11-28.2")
 
     # 単価マスタ読み込み
     csv_path = os.path.join(base_dir, "tankamaster_updated.csv")
@@ -4645,14 +4589,9 @@ def main():
                                   for a in orig_item.allocations if a.amount != 0)
                 new_sig = sorted((a['vendor'], a['kind'], a['amount'], a.get('name', ''), a.get('summary', ''))
                                  for a in new_allocs if a['amount'] != 0)
-                prev_change = (andpad_mods.get(mod_key) or {}).get('est_change') \
-                    if isinstance(andpad_mods.get(mod_key), dict) else None
-                if new_sig != orig_sig or prev_change:
-                    # 「明細を分ける」で合計を変えた記録は引き継ぐ（分ける前に戻すで見積も戻せるように）
+                if new_sig != orig_sig:
                     andpad_mods[mod_key] = {'allocs': new_allocs, 'item_name': orig_item.item_name,
                                             'base_total': orig_item.total_cost}
-                    if prev_change:
-                        andpad_mods[mod_key]['est_change'] = prev_change
                 else:
                     andpad_mods.pop(mod_key, None)
                 andpad_mods.pop(str(g_idx), None)   # 旧・位置インデックスキーの残骸は掃除
@@ -4661,24 +4600,12 @@ def main():
             _flash("材工分離の変更を適用しました。")
             st.rerun()
         if ab2.button("全ての修正をリセット", key="andpad_reset_all", type="secondary", disabled=not andpad_mods):
-            # 「明細を分ける」で合計を変えたときは、見積の原価・見積単価も元に戻す
-            reverted, kept = [], []
-            for amod_ in andpad_mods.values():
-                res_ = revert_estimate_change(mods, amod_.get('est_change')) if isinstance(amod_, dict) else ''
-                if res_ == 'reverted':
-                    reverted.append(amod_['est_change'].get('name', ''))
-                elif res_ == 'changed':
-                    kept.append(amod_['est_change'].get('name', ''))
             set_project_state('andpad_mods', {})
-            for k in [k for k in list(st.session_state.keys()) if k.startswith(("andpad_editor_", "editor_"))]:
+            for k in [k for k in list(st.session_state.keys()) if k.startswith("andpad_editor_")]:
                 del st.session_state[k]
-            st.session_state[f'_mods_logged_{current_pid}'] = mods_log_snapshot(mods)
             persist_project_mods()
-            append_project_changelog(current_pid, '手動修正', "ANDPAD材工分離: 全ての修正をリセット"
-                                     + (f"（見積の原価も元に戻す: {'、'.join(reverted)}）" if reverted else ''))
-            _flash("材工分離の修正を全てリセットしました。"
-                   + (f"見積の原価・見積単価も元に戻しました（{'、'.join(reverted)}）。" if reverted else '')
-                   + (f"{'、'.join(kept)} の見積はその後変わっているため、そのままにしました。" if kept else ''))
+            append_project_changelog(current_pid, '手動修正', "ANDPAD材工分離: 全ての修正をリセット")
+            _flash("材工分離の修正を全てリセットしました（見積の原価・見積単価はそのままです）。")
             st.rerun()
         if andpad_applied:
             ab3.info(f"{andpad_applied} 件の材工修正が適用されています。")
@@ -4691,27 +4618,21 @@ def main():
                 + "。下の「✂ 明細を分ける」で今の金額に合わせて分け直すか、「保存した分け方を捨てる」を押してください。")
         if andpad_orphans:
             st.warning(
-                f"保存した材工修正・分け方のうち {len(andpad_orphans)}件は、明細が見つからないため反映していません"
-                "（前の明細の削除や名称の変更で、明細の並びが変わったため）: "
+                f"保存した材工修正・分け方のうち {len(andpad_orphans)}件は、保存したときの明細が見つからないため反映していません"
+                "（明細の削除や名称の変更のため）: "
                 + "、".join(f"{v.get('item_name') or k}（合計 {int(v.get('base_total', 0) or 0):,}円）"
                            for k, v in andpad_orphans.items())
                 + "。必要なら「✂ 明細を分ける」で分け直してください。")
-            if st.button("見つからない明細の分け方を捨てる（合計を変えていた見積も元に戻す）", key="andpad_orphan_discard"):
-                reverted_ = []
-                for ok_, amod_ in andpad_orphans.items():
-                    if revert_estimate_change(mods, amod_.get('est_change')) == 'reverted':
-                        reverted_.append(amod_['est_change'].get('name', ''))
+            if st.button("見つからない明細の分け方を捨てる", key="andpad_orphan_discard"):
+                for ok_ in andpad_orphans:
                     andpad_mods.pop(ok_, None)
                 set_project_state('andpad_mods', andpad_mods)
-                for k in [k for k in list(st.session_state.keys()) if k.startswith(("andpad_editor_", "editor_"))]:
+                for k in [k for k in list(st.session_state.keys()) if k.startswith("andpad_editor_")]:
                     del st.session_state[k]
-                st.session_state[f'_mods_logged_{current_pid}'] = mods_log_snapshot(mods)
                 names_ = "、".join(v.get('item_name') or k for k, v in andpad_orphans.items())
-                append_project_changelog(current_pid, '手動修正', f"ANDPAD材工分離: 見つからない明細の分け方を捨てました（{names_}）"
-                                         + (f"（見積の原価も元に戻す: {'、'.join(reverted_)}）" if reverted_ else ''))
+                append_project_changelog(current_pid, '手動修正', f"ANDPAD材工分離: 見つからない明細の分け方を捨てました（{names_}）")
                 persist_project_mods()
-                _flash(f"見つからない明細の分け方を捨てました（{names_}）。"
-                       + (f"見積の原価・見積単価も元に戻しました（{'、'.join(reverted_)}）。" if reverted_ else ''))
+                _flash(f"見つからない明細の分け方を捨てました（{names_}）。見積の原価・見積単価はそのままです。")
                 st.rerun()
 
         # ===== 明細を分ける（2026-11-28 菰田様: ●共通仮設工事 は複数明細の合算。行を追加して合計を明細ごとに分けたい） =====
@@ -4777,23 +4698,16 @@ def main():
                     st.info(f"保存した分け方（保存時の合計 {int(stale_['amod'].get('base_total', 0) or 0):,}円）を表に入れています。"
                             f"「この分け方で反映」で今の金額 {orig_total:,}円 に合わせて分け直せます。")
                     if st.button("保存した分け方を捨てる", key="andpad_split_discard"):
-                        amod_ = andpad_mods.pop(sk, None)
-                        # 「分ける前に戻す」と同じく、合計を変えていたら見積の単価・原価も分ける前に戻す
-                        res_ = revert_estimate_change(mods, amod_.get('est_change')) if isinstance(amod_, dict) else ''
+                        andpad_mods.pop(sk, None)
                         set_project_state('andpad_mods', andpad_mods)
                         st.session_state.pop(pre_key, None)
                         st.session_state[gen_key] = split_gen + 1
-                        for k in [k for k in list(st.session_state.keys())
-                                  if k.startswith(("andpad_editor_", "editor_"))]:
+                        for k in [k for k in list(st.session_state.keys()) if k.startswith("andpad_editor_")]:
                             del st.session_state[k]
-                        st.session_state[f'_mods_logged_{current_pid}'] = mods_log_snapshot(mods)
                         append_project_changelog(current_pid, '手動修正',
-                                                 f"ANDPAD材工分離: {orig_it.item_name} の保存した分け方を捨てました"
-                                                 + ("（見積の原価・見積単価も元に戻す）" if res_ == 'reverted' else ''))
+                                                 f"ANDPAD材工分離: {orig_it.item_name} の保存した分け方を捨てました")
                         persist_project_mods()
-                        _flash(f"「{orig_it.item_name}」の保存した分け方を捨てました。"
-                               + ("見積の原価・見積単価も分ける前に戻しました。" if res_ == 'reverted' else '')
-                               + ("見積の原価はその後変わっているため、そのままにしました。" if res_ == 'changed' else ''))
+                        _flash(f"「{orig_it.item_name}」の保存した分け方を捨てました（見積の原価・見積単価はそのままです）。")
                         st.rerun()
                 if st.session_state.get(pre_key):
                     split_rows = st.session_state[pre_key]
@@ -4833,6 +4747,10 @@ def main():
                 split_mode = st.radio("合計の扱い", [SPLIT_MODE_FIT, SPLIT_MODE_CHANGE], key="andpad_split_mode",
                                       horizontal=True)
                 remember_widget_state("andpad_split_mode")
+                if split_mode == SPLIT_MODE_CHANGE:
+                    st.caption("見積の原価（発注単価）を入れた合計に変え、見積単価も今の粗利率のまま直します（見積の修正として"
+                               "変更履歴に残ります）。あとで「分ける前に戻す」を押しても見積は戻りません。"
+                               "戻すときは見積修正タブか、各ページの「修正」パネルで直してください。")
                 if split_mode == SPLIT_MODE_FIT and orig_total != entered_total and split_records:
                     ti_ = split_adjust_target(split_records, orig_it)
                     st.caption(f"差額 {orig_total - entered_total:+,}円は {ti_ + 1}行目"
@@ -4851,11 +4769,9 @@ def main():
                         new_allocs = fitted_rows_to_allocs(fitted)
                         new_total = sum(a['amount'] for a in new_allocs)
                         base_total, est_desc = orig_total, ''
-                        prior_amod = andpad_mods.get(sk) if isinstance(andpad_mods.get(sk), dict) else {}
-                        est_change = prior_amod.get('est_change')    # 合計を変えた記録は引き継ぐ（戻すときに使う）
                         mods_backup = copy.deepcopy(mods)
                         if not fit and new_total != orig_total:
-                            res = set_estimate_order_total(estimate_base, mods, sk, new_total, prior_change=est_change)
+                            res = set_estimate_order_total(estimate_base, mods, sk, new_total)
                             if res is None:
                                 if sk.startswith("22_"):
                                     st.error("管理費は見積の合計から自動で計算し直すため、合計を変えられません。"
@@ -4865,7 +4781,7 @@ def main():
                                              "「合計は元の金額のまま」を選ぶか、見積修正タブで原価を直してください。")
                                 new_allocs = None
                             else:
-                                base_total, est_desc, est_change = res
+                                base_total, est_desc = res
                                 # 数量が1でない明細は単価の丸めで数円ずれるので、いちばん大きい行で合わせる
                                 round_diff = int(base_total) - new_total
                                 big = max(range(len(new_allocs)), key=lambda i_: new_allocs[i_]['amount'])
@@ -4879,8 +4795,6 @@ def main():
                         if new_allocs is not None:
                             andpad_mods[sk] = {'allocs': new_allocs, 'item_name': orig_it.item_name,
                                                'base_total': int(base_total)}
-                            if est_change:
-                                andpad_mods[sk]['est_change'] = est_change
                             andpad_mods.pop(str(andpad_budget.items.index(cur_it)), None)
                             set_project_state('andpad_mods', andpad_mods)
                             if save_tpl:
@@ -4910,26 +4824,22 @@ def main():
                             st.session_state[f'_mods_logged_{current_pid}'] = mods_log_snapshot(mods)
                             persist_project_mods()
                             _flash(f"「{orig_it.item_name}」を分けて反映しました（合計 {int(base_total):,}円）。"
+                                   + (f"見積も直しました（{est_desc}）。「分ける前に戻す」では見積は戻りません。"
+                                      if est_desc else "")
                                    + ("雛形としても保存しました。" if save_tpl else ""))
                             st.rerun()
-                if sk in andpad_mods and sa2.button("分ける前に戻す", key="andpad_split_reset"):
-                    amod_ = andpad_mods.pop(sk, None)
-                    # 合計を変えていたら見積の原価・見積単価も分ける前に戻す（その後ほかで変えていたら戻さない）
-                    res_ = revert_estimate_change(mods, amod_.get('est_change')) if isinstance(amod_, dict) else ''
+                if (sk in andpad_mods and sk not in andpad_orphans   # 別の明細の保存データ（見つからない明細）は上の警告から捨てる
+                        and sa2.button("分ける前に戻す", key="andpad_split_reset")):
+                    andpad_mods.pop(sk, None)
                     set_project_state('andpad_mods', andpad_mods)
                     st.session_state.pop(pre_key, None)
                     st.session_state[gen_key] = split_gen + 1
-                    for k in [k for k in list(st.session_state.keys())
-                              if k.startswith(("andpad_editor_", "editor_"))]:
+                    for k in [k for k in list(st.session_state.keys()) if k.startswith("andpad_editor_")]:
                         del st.session_state[k]
-                    st.session_state[f'_mods_logged_{current_pid}'] = mods_log_snapshot(mods)
                     append_project_changelog(current_pid, '手動修正',
-                                             f"ANDPAD材工分離: {orig_it.item_name} を分ける前に戻しました"
-                                             + ("（見積の原価・見積単価も元に戻す）" if res_ == 'reverted' else ''))
+                                             f"ANDPAD材工分離: {orig_it.item_name} を分ける前に戻しました")
                     persist_project_mods()
-                    _flash(f"「{orig_it.item_name}」を分ける前に戻しました。"
-                           + ("見積の原価・見積単価も元に戻しました。" if res_ == 'reverted' else '')
-                           + ("見積の原価はその後変わっているため、そのままにしました。" if res_ == 'changed' else ''))
+                    _flash(f"「{orig_it.item_name}」を分ける前に戻しました（見積の原価・見積単価はそのままです）。")
                     st.rerun()
 
         with st.expander("ANDPAD貼り付け用（列ごとにコピー・合計行は含みません）", expanded=False):

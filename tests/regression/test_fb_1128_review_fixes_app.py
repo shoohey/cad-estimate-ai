@@ -297,7 +297,9 @@ def test_change_total_refused_for_management_fee(app_dir):
     assert keys
 
 
-def test_reset_split_also_reverts_estimate_change(app_dir):
+def test_reset_split_keeps_estimate_change_and_says_so(app_dir):
+    """「合計を変える」で直した見積は見積の修正として残る。分ける前に戻す・全ての修正をリセットは分け方だけを戻し、
+    見積はそのままと表示する（見積も戻す仕組みは反証3回目で廃止。test_fb_1128_review2_app.py の冒頭を参照）"""
     at = _boot(app_dir)
     before = _metric(at, "発注総額")
     n_log = len(_log(app_dir))
@@ -305,6 +307,8 @@ def test_reset_split_also_reverts_estimate_change(app_dir):
     _split(at, KYOTSU_KEY, {"0": {"施工費": 100000}, "1": {"施工費": 67000}, "2": {"施工費": 60000}},
            change_total=True)
     assert _metric(at, "発注総額") == before + 227000 - 272952
+    assert any("分ける前に戻す" in m.value and "見積は戻りません" in m.value for m in at.success), \
+        [m.value for m in at.success]
     # 変更履歴は1件にまとめる（手動修正が二重に出ない）
     new_logs = _log(app_dir)[n_log:]
     assert len(new_logs) == 1 and "原価" in new_logs[0]["summary"], new_logs
@@ -312,15 +316,16 @@ def test_reset_split_also_reverts_estimate_change(app_dir):
     _ok(at)
     saved = _data(app_dir)
     assert KYOTSU_KEY not in (saved.get('andpad_mods') or {})
-    assert not [v for v in saved['mods']['overrides'].values() if v.get('order_price') == 227000]
-    assert _metric(at, "発注総額") == before
+    assert _metric(at, "発注総額") == before + 227000 - 272952
+    assert any("そのまま" in m.value for m in at.success), [m.value for m in at.success]
     # 全ての修正をリセットでも同じ
     at.button(key="andpad_split_example").click().run()
     _split(at, KYOTSU_KEY, {"0": {"施工費": 100000}, "1": {"施工費": 67000}}, change_total=True, gen=4)
     assert _metric(at, "発注総額") == before + 167000 - 272952
     at.button(key="andpad_reset_all").click().run()
     _ok(at)
-    assert _metric(at, "発注総額") == before
+    assert not (_data(app_dir).get('andpad_mods') or {})
+    assert _metric(at, "発注総額") == before + 167000 - 272952
 
 
 def test_change_total_with_fractional_quantity_keeps_rows_non_negative(app_dir):

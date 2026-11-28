@@ -172,7 +172,7 @@ def linked_order_price(old_estimate: Any, old_order: Any, new_estimate: Any,
         old_est, old_ord = 0.0, 0.0
     if new_est < 0 and old_est < 0 and old_ord < 0:
         # マイナスの明細（金物費捻出など）は同じ原価率のマイナスのまま（0円にすると捻出分が消える。2026-11-28 反証）
-        return int(round(new_est * min(max(old_ord / old_est, 0.0), 1.0)))
+        return int(round(new_est * min(max(old_ord / old_est, 0.0), 10.0)))
     if new_est <= 0:
         return 0
     ratio = old_ord / old_est if old_est > 0 and old_ord > 0 else default_cost_ratio

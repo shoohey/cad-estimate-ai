@@ -1,14 +1,14 @@
 """2026-11-28 FB対応の反証テスト（2回目）で見つかった不具合の再現（画面）
 
 D1 合計を変えて分けたあとに直した数量・名称・摘要が、「分ける前に戻す」「全ての修正をリセット」で消える
-D2 ANDPADの表の「変更を適用」で、合計を変えた記録が消えて見積を戻せなくなる
-D3 先に追加した行を削除すると、後の追加行の分け方と見積の変更が宙に浮く（黙って外れる・戻せない）
+D2/D3/H3・反証3回目: 「分ける前に戻す」などで見積も戻す仕組みは、分け方のキー（ANDPADの並び順）がずれると
+   別の明細の見積を戻す・戻せない不具合が続いたため廃止。合計を変えた見積はふつうの見積の修正として残し、
+   分け方を戻す・捨てる操作は見積に触れない（画面にそう表示する）。ここではその動きを確かめる
 D4 同じ名前の追加行の追加・削除が変更履歴に正しく残らない
 D5 変更案・明細を分けるのボタンで、後ろのタブで開いたパネル・選択が消える
 D6 マイナスの明細の単価を直すと、原価の連動で原価が0円になる
 D8 粗利率調整中に「AIに教える」と、金額を変えていないのに差額が記録される
 D9 表示名が同じ明細を個別に選べない
-H3 反映していない「合計を変えた」分け方を捨てると、見積の変更だけが残る（分ける前に戻すとそろえる）
 """
 import json
 import os
@@ -126,6 +126,19 @@ def _grid_df(at):
 # ---------------------------------------------------------------------------
 # D1: 「分ける前に戻す」が、分けたあとで別の画面で直した数量（名称・摘要）を黙って消す
 # ---------------------------------------------------------------------------
+def _split_key_for(at, name, cat):
+    ff = at.selectbox(key="andpad_split_item").format_func
+
+    def _label(k):
+        try:
+            return ff(k)
+        except Exception:
+            return ""
+    ks = [k for k in (f"{cat}_0_{n}" for n in range(8)) if f"/ {name}" in _label(k)]
+    assert ks, [(k, _label(k)) for k in (f"{cat}_0_{n}" for n in range(8))]
+    return ks[0]
+
+
 def test_d1_revert_discards_later_quantity_edit(app_dir):
     at = _boot(app_dir)
     _change_total_kyotsu(at)
@@ -166,13 +179,12 @@ def test_d1b_reset_all_discards_later_name_edit(app_dir):
 # ---------------------------------------------------------------------------
 # D2: ANDPAD表の「変更を適用」で、分けた明細の est_change（合計を変えた記録）が消え、戻せなくなる
 # ---------------------------------------------------------------------------
-def test_d2_grid_apply_drops_est_change(app_dir):
+def test_d2_grid_apply_then_undo_split_keeps_estimate(app_dir):
+    """合計を変えて分け → 表で発注先を直して「変更を適用」→「分ける前に戻す」: 分け方だけ戻り、見積の変更は残る"""
     at = _boot(app_dir)
     before = _metric(at, "発注総額")
     _change_total_kyotsu(at)
-    assert 'est_change' in _data(app_dir)['andpad_mods'][KYOTSU_KEY]
     assert _metric(at, "発注総額") == before + 227000 - 272952
-    # 上の表で、分けた行の1つの発注先だけ直して「変更を適用」
     df = _grid_df(at)
     idx = [i for i, r in df.iterrows() if '中電' in str(r['摘要'])]
     assert idx, df[['名称', '摘要']].to_string()
@@ -184,13 +196,14 @@ def test_d2_grid_apply_drops_est_change(app_dir):
     _ok(at)
     amod = _data(app_dir)['andpad_mods'][KYOTSU_KEY]
     assert ('中部電力', 67000) in {(a['vendor'], a['amount']) for a in amod['allocs']}
-    # 分ける前に戻す → 見積の原価も分ける前（272,952円）に戻るはず
     at.selectbox(key="andpad_split_item").set_value(KYOTSU_KEY).run()
     at.button(key="andpad_split_reset").click().run()
     _ok(at)
-    assert _metric(at, "発注総額") == before, (
-        f"est_change lost after grid 変更を適用: amod keys before reset={sorted(amod)}; "
-        f"23_1 override now={_data(app_dir)['mods']['overrides'].get(KYOTSU_EST)}")
+    saved = _data(app_dir)
+    assert KYOTSU_KEY not in (saved.get('andpad_mods') or {})
+    assert saved['mods']['overrides'][KYOTSU_EST]['order_price'] == 227000
+    assert _metric(at, "発注総額") == before + 227000 - 272952
+    assert any("そのまま" in m.value for m in at.success), [m.value for m in at.success]
 
 
 # ---------------------------------------------------------------------------
@@ -207,52 +220,30 @@ def _add_rows(at, tab, rows):
     at.radio(key=f"assist_{tab}_fix_sub").set_value("今の明細を直す").run()
 
 
-def test_d3_delete_earlier_added_row_orphans_split_and_est_change(app_dir):
+def test_d3_delete_earlier_added_row_reports_orphan_and_keeps_estimate(app_dir):
+    """先に追加した行を削除して分け方の明細が見つからなくなったら、黙って外さず知らせる。
+    全ての修正をリセットしても、合計を変えた見積（物置 80,000）はそのまま（ほかの明細の見積にも触れない）"""
     at = _boot(app_dir)
-    before = _metric(at, "発注総額")
     _add_rows(at, "cad", [("カーポート", 300000), ("物置", 100000)])
-    new_items = _data(app_dir)['mods']['new_items']
-    assert [n['name'] for n in new_items] == ["カーポート", "物置"]
-    cat = new_items[1]['cat_no']
-    sb = at.selectbox(key="andpad_split_item")
-    ff = sb.format_func
-
-    def _label(k):
-        try:
-            return ff(k)
-        except Exception:
-            return None
-    cands = {k: _label(k) for k in (f"{cat}_0_{n}" for n in range(6))}
-    monooki_key = [k for k, v in cands.items() if v and "物置" in v][0]
-    at.selectbox(key="andpad_split_item").set_value(monooki_key).run()
+    cat = _data(app_dir)['mods']['new_items'][1]['cat_no']
+    key = _split_key_for(at, "物置", cat)
+    at.selectbox(key="andpad_split_item").set_value(key).run()
     _ok(at)
-    _split(at, monooki_key, {"0": {"材料費": 80000}}, change_total=True, gen=0)
+    _split(at, key, {"0": {"材料費": 80000}}, change_total=True, gen=0)
     _ok(at)
     assert _data(app_dir)['mods']['new_items'][1]['order_price'] == 80000
-    after_split = _metric(at, "発注総額")
-    # カーポート（new_0）を削除
     _fix(at, "cad", "new_0")
     _widget(at, "checkbox", "assist_cad_fix_delconfirm_new_0_").check().run()
     at.button(key="assist_cad_fix_delete").click().run()
     _ok(at)
     assert [n['name'] for n in _data(app_dir)['mods']['new_items']] == ["物置"]
-    warn = [w.value for w in at.warning if "反映していません" in w.value]
-    # 物置の分け方が黙って外れていないか（反映中 or 反映していないと知らせる）
-    ff2 = at.selectbox(key="andpad_split_item").format_func
-    labels = []
-    for n in range(6):
-        try:
-            labels.append(ff2(f"{cat}_0_{n}"))
-        except Exception:
-            pass
-    shown_split = [l for l in labels if "物置" in l]
-    # 全ての修正をリセット → 物置の原価も元（67,000）に戻るはず
+    assert any("見つからない" in w.value and "物置" in w.value for w in at.warning), [w.value for w in at.warning]
     at.button(key="andpad_reset_all").click().run()
     _ok(at)
-    msgs = [s.value for s in at.success] + [i.value for i in at.info]
-    assert _data(app_dir)['mods']['new_items'][0]['order_price'] == 67000, (
-        f"物置 estimate change from split was not reverted after deleting earlier added row; warnings={warn}; "
-        f"shown_split={shown_split}; msgs={msgs}; before={before} after_split={after_split}")
+    saved = _data(app_dir)
+    assert not (saved.get('andpad_mods') or {})
+    assert saved['mods']['new_items'][0]['order_price'] == 80000
+    assert any("そのまま" in m.value for m in at.success), [m.value for m in at.success]
 
 
 # ---------------------------------------------------------------------------
@@ -367,42 +358,45 @@ def test_d9_identical_labels_cannot_be_selected_individually(app_dir):
     assert names and names[0].startswith("assist_summary_fix_name_8_1_"), (names, "split selector ->", split_sel)
 
 
-def test_h1_chain_change_total_twice_then_fit_then_revert(app_dir):
+def test_h1_chain_change_total_twice_then_fit_then_undo(app_dir):
+    """合計を2回変えて、合計そのままで分け直し、分ける前に戻す: 見積は最後に変えた金額のまま・分け方は消える"""
     at = _boot(app_dir)
     before = _metric(at, "発注総額")
     at.button(key="andpad_split_example").click().run()
     _split(at, KYOTSU_KEY, {"0": {"施工費": 100000}, "1": {"施工費": 67000}}, change_total=True)
     assert _data(app_dir)['mods']['overrides'][KYOTSU_EST]['order_price'] == 167000
-    # 2回目の合計変更（表は保存した分け方から）
     _split(at, KYOTSU_KEY, {"0": {"施工費": 200000}}, change_total=True, gen=2)
     assert _data(app_dir)['mods']['overrides'][KYOTSU_EST]['order_price'] == 267000
-    # 3回目は合計そのまま
     r = at.radio(key="andpad_split_mode")
     r.set_value(r.options[0]).run()
     _split(at, KYOTSU_KEY, {"1": {"施工費": 50000}}, gen=3)
     assert _data(app_dir)['andpad_mods'][KYOTSU_KEY]['base_total'] == 267000
     at.button(key="andpad_split_reset").click().run()
     _ok(at)
-    assert KYOTSU_EST not in _data(app_dir)['mods']['overrides']
-    assert _metric(at, "発注総額") == before
+    saved = _data(app_dir)
+    assert KYOTSU_KEY not in (saved.get('andpad_mods') or {})
+    assert saved['mods']['overrides'][KYOTSU_EST]['order_price'] == 267000
+    assert _metric(at, "発注総額") == before + 267000 - 272952
 
 
-def test_h2_revert_after_restart_json_roundtrip(app_dir):
+def test_h2_undo_after_restart_json_roundtrip(app_dir):
+    """保存したJSONから開き直しても「分ける前に戻す」が使え、分け方だけ消える"""
     at = _boot(app_dir)
     before = _metric(at, "発注総額")
     at.button(key="andpad_split_example").click().run()
     _split(at, KYOTSU_KEY, {"0": {"施工費": 100000}, "1": {"施工費": 67000}}, change_total=True)
-    # 新しいセッション（再起動相当）: 保存した JSON から復元
     at2 = _boot(app_dir)
-    assert _data(app_dir)['andpad_mods'][KYOTSU_KEY]['est_change']['set']['order_price'] == 167000
+    assert _data(app_dir)['andpad_mods'][KYOTSU_KEY]['base_total'] == 167000
+    assert 'est_change' not in _data(app_dir)['andpad_mods'][KYOTSU_KEY]
     at2.selectbox(key="andpad_split_item").set_value(KYOTSU_KEY).run()
     at2.button(key="andpad_split_reset").click().run()
     _ok(at2)
-    assert _metric(at2, "発注総額") == before
+    assert KYOTSU_KEY not in (_data(app_dir).get('andpad_mods') or {})
+    assert _metric(at2, "発注総額") == before + 167000 - 272952
 
 
-def test_h3_discard_stale_split_also_reverts_estimate(app_dir):
-    """反映していない「合計を変えた」分け方を捨てると、見積の原価・見積単価も分ける前に戻す（分ける前に戻すと同じ）"""
+def test_h3_discard_stale_split_keeps_estimate_and_says_so(app_dir):
+    """反映していない分け方を捨てても見積には触れず、そのことを表示する"""
     at = _boot(app_dir)
     at.button(key="andpad_split_example").click().run()
     _split(at, KYOTSU_KEY, {"0": {"施工費": 100000}, "1": {"施工費": 67000}}, change_total=True)
@@ -413,28 +407,19 @@ def test_h3_discard_stale_split_also_reverts_estimate(app_dir):
     at.button(key="andpad_split_discard").click().run()
     _ok(at)
     saved = _data(app_dir)
-    ov = saved['mods']['overrides'].get(KYOTSU_EST) or {}
+    ov = saved['mods']['overrides'][KYOTSU_EST]
     assert KYOTSU_KEY not in (saved.get('andpad_mods') or {})
-    assert ov.get('quantity') == 2.0                                  # あとで直した数量は残す
-    assert ov.get('order_price', 272952) == 272952                    # 原価は分ける前に戻る
-    assert ov.get('estimate_price', 401700) == 401700
+    assert (ov['quantity'], ov['order_price']) == (2.0, 167000)
     msgs = [s.value for s in at.success]
-    assert any("捨てました" in m and "原価" in m for m in msgs), msgs
+    assert any("捨てました" in m and "そのまま" in m for m in msgs), msgs
 
 
 def test_orphan_split_is_reported_and_discardable(app_dir):
-    """明細が見つからなくなった分け方は、黙って消さずに知らせ、捨てられる（捨てると見積の変更も戻る）"""
+    """明細が見つからなくなった分け方は、黙って消さずに知らせ、捨てられる（見積には触れない）"""
     at = _boot(app_dir)
     _add_rows(at, "cad", [("カーポート", 300000), ("物置", 100000)])
     cat = _data(app_dir)['mods']['new_items'][1]['cat_no']
-    ff = at.selectbox(key="andpad_split_item").format_func
-
-    def _label(k):
-        try:
-            return ff(k)
-        except Exception:
-            return ""
-    key = [k for k in (f"{cat}_0_{n}" for n in range(6)) if "物置" in _label(k)][0]
+    key = _split_key_for(at, "物置", cat)
     at.selectbox(key="andpad_split_item").set_value(key).run()
     _split(at, key, {"0": {"材料費": 80000}}, change_total=True, gen=0)
     _fix(at, "cad", "new_0")
@@ -447,5 +432,50 @@ def test_orphan_split_is_reported_and_discardable(app_dir):
     saved = _data(app_dir)
     assert not (saved.get('andpad_mods') or {})
     assert saved['mods']['new_items'][0]['name'] == "物置"
-    assert saved['mods']['new_items'][0]['order_price'] == 67000
+    assert saved['mods']['new_items'][0]['order_price'] == 80000
     assert not any("見つからない" in w.value for w in at.warning)
+
+
+def test_undo_on_item_that_took_over_the_key_does_not_touch_other_estimates(app_dir):
+    """反証3回目: [カーポート, 物置, 倉庫] で物置を合計を変えて分け、カーポートを削除 → 物置の分け方のキーに倉庫が入る。
+    倉庫を分けて「分ける前に戻す」を押しても、物置の見積（80,000）は変わらない"""
+    at = _boot(app_dir)
+    _add_rows(at, "cad", [("カーポート", 300000), ("物置", 100000), ("倉庫", 200000)])
+    cat = _data(app_dir)['mods']['new_items'][1]['cat_no']
+    key = _split_key_for(at, "物置", cat)
+    at.selectbox(key="andpad_split_item").set_value(key).run()
+    _split(at, key, {"0": {"材料費": 80000}}, change_total=True, gen=0)
+    _ok(at)
+    _fix(at, "cad", "new_0")
+    _widget(at, "checkbox", "assist_cad_fix_delconfirm_new_0_").check().run()
+    at.button(key="assist_cad_fix_delete").click().run()
+    _ok(at)
+    at = _boot(app_dir)
+    at.selectbox(key="andpad_split_item").set_value(key).run()
+    _ok(at)
+    assert "倉庫" in at.selectbox(key="andpad_split_item").format_func(key)
+    gen = 0
+    _split(at, key, {"0": {"材料費": 100000}}, added=[{"名称": "倉庫基礎", "施工費": 34000}], gen=gen)
+    _ok(at)
+    at = _boot(app_dir)
+    at.selectbox(key="andpad_split_item").set_value(key).run()
+    at.button(key="andpad_split_reset").click().run()
+    _ok(at)
+    items = {n['name']: n for n in _data(app_dir)['mods']['new_items']}
+    assert items["物置"]['order_price'] == 80000
+    assert items["倉庫"]['order_price'] == 134000
+
+
+def test_orphan_split_has_no_reset_button_on_the_other_item(app_dir):
+    """名称が変わって別の明細の保存データになった分け方は、その明細の「分ける前に戻す」で捨てさせない（名前を取り違えた表示になる）"""
+    at = _boot(app_dir)
+    at.button(key="andpad_split_example").click().run()
+    _split(at, KYOTSU_KEY, {"1": {"施工費": 67000}, "2": {"施工費": 60000}})
+    _fix(at, "summary", KYOTSU_EST)
+    _widget(at, "text_input", f"assist_summary_fix_name_{KYOTSU_EST}_").set_value("共通仮設工事（改）").run()
+    at.button(key="assist_summary_fix_apply").click().run()
+    _ok(at)
+    assert any("見つからない" in w.value for w in at.warning), [w.value for w in at.warning]
+    at.selectbox(key="andpad_split_item").set_value(KYOTSU_KEY).run()
+    assert not [b for b in at.button if b.key == "andpad_split_reset"]
+    assert [b for b in at.button if b.key == "andpad_orphan_discard"]
