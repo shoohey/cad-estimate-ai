@@ -127,6 +127,32 @@ def merge_proposal_edits(proposals: list[dict] | None,
 DEFAULT_COST_RATIO = 0.67   # 粗利33%運用 → 原価率67%（原価未設定の明細にだけ使う）
 
 
+def linked_estimate_price(old_estimate: Any, old_order: Any, new_order: Any,
+                          default_cost_ratio: float = DEFAULT_COST_RATIO) -> int:
+    """原価（発注単価）を変えたとき、同じ粗利率を保つように見積単価（販価）を再計算する（linked_order_price の逆）。
+
+    元の原価・販価が無い明細は粗利33%（原価率67%）で計算する。
+    """
+    try:
+        new_ord = float(new_order or 0)
+    except (TypeError, ValueError):
+        return 0
+    if new_ord <= 0:
+        return 0
+    try:
+        old_est = float(old_estimate or 0)
+        old_ord = float(old_order or 0)
+    except (TypeError, ValueError):
+        old_est, old_ord = 0.0, 0.0
+    if old_est > 0 and old_ord <= 0:
+        # 原価0円で販価だけある明細（●33調整分など）は粗利率が分からないので販価はそのまま（2026-11-28 反証）
+        return int(round(old_est))
+    ratio = old_ord / old_est if old_est > 0 and old_ord > 0 else default_cost_ratio
+    # 赤字の明細（原価＞販価）も同じ比率を保つ（1.0で頭打ちにしない。極端な値だけ抑える）
+    ratio = min(max(ratio, 0.01), 10.0)
+    return int(round(new_ord / ratio))
+
+
 def linked_order_price(old_estimate: Any, old_order: Any, new_estimate: Any,
                        default_cost_ratio: float = DEFAULT_COST_RATIO) -> int:
     """見積単価（販価）を変えたとき、同じ粗利率を保つように原価（発注単価）を再計算する。
@@ -139,13 +165,16 @@ def linked_order_price(old_estimate: Any, old_order: Any, new_estimate: Any,
         new_est = float(new_estimate or 0)
     except (TypeError, ValueError):
         return 0
-    if new_est <= 0:
-        return 0
     try:
         old_est = float(old_estimate or 0)
         old_ord = float(old_order or 0)
     except (TypeError, ValueError):
         old_est, old_ord = 0.0, 0.0
+    if new_est < 0 and old_est < 0 and old_ord < 0:
+        # マイナスの明細（金物費捻出など）は同じ原価率のマイナスのまま（0円にすると捻出分が消える。2026-11-28 反証）
+        return int(round(new_est * min(max(old_ord / old_est, 0.0), 1.0)))
+    if new_est <= 0:
+        return 0
     ratio = old_ord / old_est if old_est > 0 and old_ord > 0 else default_cost_ratio
     ratio = min(max(ratio, 0.0), 1.0)
     return int(round(new_est * ratio))

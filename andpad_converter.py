@@ -517,6 +517,27 @@ class ANDPADAllocation:
     kind: str      # '材' or '工'
     amount: int    # 金額
     note: str = ""  # 補足（例: 施工費分・架台分）
+    # 明細を分けたとき（2026-11-28 ご指摘: 共通仮設工事など複数明細の合算を行ごとに）の、この行の名称・摘要。
+    # name が空なら分けていない配分＝明細の名称・摘要のまま
+    name: str = ""
+    summary: str = ""
+
+
+def alloc_display_name(item, alloc) -> str:
+    """配分1行の名称（明細を分けた行はその行の名称、それ以外は明細の名称）"""
+    return (getattr(alloc, 'name', '') or '') or (item.item_name or '')
+
+
+def alloc_display_summary(item, alloc) -> str:
+    """配分1行の摘要。分けた行はその行の摘要（空なら空）。分けていない行は明細の摘要で、
+    材工に分かれていれば配分の補足（※施工費分など）を添える（従来の明細一覧と同じ）"""
+    if getattr(alloc, 'name', ''):
+        s = alloc.summary or ''
+    else:
+        s = item.summary or ''
+    if len(item.allocations) > 1 and alloc.note:
+        return f"{s}　※{alloc.note}" if s else f"※{alloc.note}"
+    return s
 
 
 @dataclass

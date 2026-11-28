@@ -21,7 +21,7 @@ from cad_parser import load_cad_from_bytes, load_cad_file, CADData
 from estimate_calculator import (calculate_estimate, load_unit_prices, Estimate,
                                   EstimateItem, miraie_standard_count)
 from andpad_converter import (convert_to_andpad, ANDPADBudget,
-                              ANDPADAllocation, vendor_sort_key)
+                              ANDPADAllocation, vendor_sort_key, alloc_display_name, alloc_display_summary)
 from feedback_handler import submit_feedback as send_feedback_to_company, notify_feedback_status
 import cloud_store
 import equipment_db
@@ -33,10 +33,13 @@ import html as _html
 from ui_helpers import (FIX_LABEL, FIX_REASON_OPTIONS, validate_fix_selection, fix_note_label,
                         make_fix_note, library_upsert, library_entry_is_own)
 from andpad_grid import (GRID_COLUMNS, PASTE_COLUMNS, build_andpad_grid, paste_columns,
-                         paste_table_text, apply_grid_edits, edited_item_indexes)
+                         paste_table_text, apply_grid_edits, edited_item_indexes,
+                         SPLIT_COLUMNS, split_editor_rows, split_example_rows,
+                         template_rows, has_split_example, KYOTSU_KASETSU_EXAMPLE_AMOUNTS, split_adjust_target,
+                         split_rows_fitted, fitted_rows_to_allocs)
 from ui_helpers import (proposal_number,
                         project_display_label, project_full_label, merge_proposal_edits,
-                        parse_amount_jp, linked_order_price, FB_STATUSES, FB_STATUS_FIXED,
+                        parse_amount_jp, linked_order_price, linked_estimate_price, FB_STATUSES, FB_STATUS_FIXED,
                         normalize_fb_status, fb_status_color, validate_fb_status_change,
                         apply_fb_status_change, ACTIVE_FB_STATUSES, fb_is_archived,
                         partition_feedbacks, fb_timeline_text, release_log_rows,
@@ -830,14 +833,12 @@ def create_andpad_excel(budget: ANDPADBudget) -> bytes:
 
     row_num = 2
     for item in budget.items:
-        multi = len(item.allocations) > 1
         for alloc in item.allocations:
-            summary = item.summary
-            if multi and alloc.note:
-                summary = f"{summary}　※{alloc.note}" if summary else f"※{alloc.note}"
+            # 分けた行（明細を分ける）はその行の名称・摘要。分けていない行は明細の名称・摘要＋配分の補足
+            summary = alloc_display_summary(item, alloc)
             ws.cell(row=row_num, column=1, value=item.work_category)
             ws.cell(row=row_num, column=2, value=alloc.vendor)
-            ws.cell(row=row_num, column=3, value=item.item_name)
+            ws.cell(row=row_num, column=3, value=alloc_display_name(item, alloc))
             ws.cell(row=row_num, column=4, value=summary)
             ws.cell(row=row_num, column=5, value=item.quantity)
             ws.cell(row=row_num, column=5).number_format = '#,##0.00'
@@ -950,11 +951,9 @@ def create_vendor_csv(budget: ANDPADBudget) -> bytes:
         writer.writerow([vendor, '', '', f"合計 {data['total']}", ''])
         writer.writerow(['工事種別', '名称', '摘要', '数量', '単位', '材料費', '施工費', '金額'])
         for item, alloc in data['details']:
-            summary = item.summary
-            if len(item.allocations) > 1 and alloc.note:
-                summary = f"{summary}　※{alloc.note}" if summary else f"※{alloc.note}"
+            summary = alloc_display_summary(item, alloc)
             writer.writerow([
-                item.work_category, item.item_name, summary,
+                item.work_category, alloc_display_name(item, alloc), summary,
                 f"{item.quantity:.2f}", item.unit,
                 alloc.amount if alloc.kind == '材' else 0,
                 alloc.amount if alloc.kind == '工' else 0,
@@ -970,16 +969,12 @@ def create_andpad_csv(budget: ANDPADBudget) -> bytes:
     writer.writerow(['工事種別', '細目工種（発注先）', '名称', '摘要',
                      '数量', '単位', '材料費', '施工費', '発注金額'])
     for item in budget.items:
-        multi = len(item.allocations) > 1
         for alloc in item.allocations:
-            summary = item.summary
-            if multi and alloc.note:
-                summary = f"{summary}　※{alloc.note}" if summary else f"※{alloc.note}"
             writer.writerow([
                 item.work_category,
                 alloc.vendor,
-                item.item_name,
-                summary,
+                alloc_display_name(item, alloc),
+                alloc_display_summary(item, alloc),
                 f"{item.quantity:.2f}",
                 item.unit,
                 alloc.amount if alloc.kind == '材' else 0,
@@ -1061,6 +1056,37 @@ def _notice_target():
 def _flash(message: str, kind: str = "success"):
     """st.rerun()を跨いで表示するメッセージを積む（main冒頭の通知枠で表示・消費）"""
     st.session_state.setdefault('_flash_msgs', []).append((kind, message))
+
+
+_WIDGET_KEEP = '_widget_keep'
+
+
+def keep_widget_state(key: str, options=None):
+    """st.rerun() で消えた入力状態（後ろのタブのパネルの開閉・選択）を戻す。部品を作る前に呼ぶ。
+
+    実行の途中で st.rerun() すると、その実行でまだ描いていない部品の状態は捨てられる（Streamlit 1.54）。
+    控えておいた値が今の選択肢に無いときは戻さない。value= / index= を渡す部品には使わない（警告が出る）。
+    """
+    keep = st.session_state.get(_WIDGET_KEEP) or {}
+    if key not in st.session_state and key in keep and (options is None or keep[key] in options):
+        st.session_state[key] = keep[key]
+
+
+def remember_widget_state(key: str):
+    """keep_widget_state 用に今の値を控える（部品を作った後に呼ぶ）"""
+    if key in st.session_state:
+        st.session_state.setdefault(_WIDGET_KEEP, {})[key] = st.session_state[key]
+
+
+def dedup_labels(keys, label_fn) -> dict:
+    """表示名が同じ選択肢に「（同じ表示の2つ目）」などを付けて区別する。
+    Streamlit の selectbox は表示名で選択を持つので、同じ表示名だと最後の1つしか選べない（2026-11-28 反証）"""
+    labels, seen = {}, {}
+    for k in keys:
+        base = label_fn(k)
+        seen[base] = seen.get(base, 0) + 1
+        labels[k] = base if seen[base] == 1 else f"{base}　（同じ表示の{seen[base]}つ目）"
+    return labels
 
 
 def _render_flash():
@@ -1235,6 +1261,149 @@ def _apply_ai_proposal(estimate_base: Estimate, mods: dict, p: dict) -> str | No
             ov['order_price'] = new_ord
     mods.setdefault('overrides', {})[key] = ov
     return desc
+
+
+def _int_or_zero(v) -> int:
+    """表の数字 → 整数（空・数字でない・NaN は0）"""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return 0
+    return 0 if (math.isnan(f) or math.isinf(f)) else int(round(f))
+
+
+def andpad_key_estimate_ref(estimate_base: Estimate, mods: dict, stable_key: str):
+    """ANDPAD明細の安定キー（工事番号_明細コード_出現順）→ 見積の明細。
+
+    戻り値は ('override', 'cat_idx', 元の明細) ／ ('new', new_items の番号, 追加行dict) ／ None。
+    convert_to_andpad と同じく、削除した明細を除いた並び（元の明細 → 追加行）で出現順を数える。
+    """
+    try:
+        cat_s, child_s, occ_s = str(stable_key).split('_')
+        cat_no, child_no, occ = int(cat_s), int(child_s), int(occ_s)
+    except (ValueError, TypeError):
+        return None
+    if cat_no == 22:
+        return None     # 管理費は見積の合計から毎回計算し直す（修正しても反映されない）
+    deleted = mods.get('deleted', set()) or set()
+    count = 0
+    for cat in estimate_base.categories:
+        if cat.no != cat_no:
+            continue
+        for i, it in enumerate(cat.items):
+            if f"{cat.no}_{i}" in deleted or it.child_no != child_no:
+                continue
+            if count == occ:
+                return ('override', f"{cat.no}_{i}", it)
+            count += 1
+    for j, new in enumerate(mods.get('new_items', []) or []):
+        if new.get('cat_no') == cat_no and int(new.get('andpad_code') or 0) == child_no:
+            if count == occ:
+                return ('new', j, new)
+            count += 1
+    return None
+
+
+def set_estimate_order_total(estimate_base: Estimate, mods: dict, stable_key: str, new_total: int,
+                             prior_change: dict | None = None) -> tuple[int, str, dict] | None:
+    """見積の明細の原価（発注金額）を new_total に合わせ、見積単価は今の粗利率のまま連動させる。
+
+    ANDPAD「明細を分ける」で合計を変えたとき用（2026-11-28）。
+    戻り値は (直した後の発注金額, 変更内容, 戻すための記録) か None。
+    記録は「分ける前に戻す」で見積も戻すのに使う（revert_estimate_change）。前回の記録 prior_change が
+    今の値のままなら、その「変える前」を引き継ぐ（何度変えても、戻すと分ける前の見積に戻る）。
+    """
+    ref = andpad_key_estimate_ref(estimate_base, mods, stable_key)
+    if ref is None:
+        return None
+    kind, key, src = ref
+    had = {}
+    if kind == 'override':
+        ov = dict(mods.get('overrides', {}).get(key) or {})
+        had = {'override': bool(ov)}
+        qty = float(ov.get('quantity', src.quantity) or 0)
+        old_est = ov.get('estimate_price', src.estimate_price)
+        old_ord = ov.get('order_price', src.order_price)
+        name = ov.get('name', src.name)
+    else:
+        qty = float(src.get('quantity') or 0)
+        old_est, old_ord, name = src.get('estimate_price'), src.get('order_price'), src.get('name', '')
+    prev = {'estimate_price': int(old_est or 0), 'order_price': int(old_ord or 0)}
+    if qty <= 0:
+        return None
+    new_ord = int(round(int(new_total) / qty))
+    new_est = linked_estimate_price(old_est, old_ord, new_ord)
+    if (isinstance(prior_change, dict) and prior_change.get('kind') == kind
+            and str(prior_change.get('key')) == str(key)
+            and (prior_change.get('set') or {}) == prev):
+        # 前回「合計を変えた」ままなら、その「変える前」を引き継ぐ（戻すと分ける前の見積に戻る）
+        prev = dict(prior_change.get('prev') or prev)
+        had = dict(prior_change.get('had') or had)
+    if kind == 'override':
+        ov.setdefault('quantity', src.quantity)
+        ov['order_price'] = new_ord
+        ov['estimate_price'] = new_est
+        mods.setdefault('overrides', {})[key] = ov
+    else:
+        src['order_price'] = new_ord
+        src['estimate_price'] = new_est
+    desc = (f"{name}: 原価 {int(old_ord or 0):,}円 → {new_ord:,}円"
+            f"（見積単価 {int(old_est or 0):,}円 → {new_est:,}円）")
+    change = {'kind': kind, 'key': key, 'name': name, 'prev': prev, 'had': had, 'qty': qty,
+              'set': {'estimate_price': int(new_est), 'order_price': int(new_ord)}}
+    return int(qty * new_ord), desc, change
+
+
+def revert_estimate_change(mods: dict, change: dict | None) -> str:
+    """set_estimate_order_total で変えた見積単価・原価だけを元に戻す（数量・名称・摘要などあとで直した内容は残す）。
+
+    戻り値: 'reverted'（戻した）／'changed'（単価・原価がその後ほかで変わっているので戻さない）／''（記録なし）
+    """
+    if not isinstance(change, dict) or change.get('kind') not in ('override', 'new'):
+        return ''
+    setv = change.get('set') or {}
+    prev = change.get('prev') or {}
+
+    def _same(d):
+        return (int(d.get('order_price') or 0) == setv.get('order_price')
+                and int(d.get('estimate_price') or 0) == setv.get('estimate_price'))
+
+    if change['kind'] == 'override':
+        overrides = mods.get('overrides') or {}
+        cur = overrides.get(change.get('key'))
+        if not cur or not _same(cur):
+            return 'changed'
+        had = change.get('had') or {}
+        # 修正データは数量・見積単価・原価がそろっている必要がある（apply_modifications）ので、単価と原価を書き戻す
+        cur['estimate_price'] = int(prev.get('estimate_price') or 0)
+        cur['order_price'] = int(prev.get('order_price') or 0)
+        # 分けるときに作った修正で、その後ほかを直していなければ修正ごと外す（「修正済み」の印も消える）
+        if (had.get('override') is False and set(cur) <= {'quantity', 'estimate_price', 'order_price'}
+                and abs(float(cur.get('quantity', 0) or 0) - float(change.get('qty', -1))) < 1e-9):
+            overrides.pop(change['key'], None)
+        return 'reverted'
+    items = mods.get('new_items') or []
+    try:
+        j = int(change.get('key'))
+    except (TypeError, ValueError):
+        j = -1
+    # 追加行は前の行を削除すると番号が繰り上がるので、名前と金額で探す（記録した番号を優先）
+    order = ([j] if 0 <= j < len(items) else []) + [i for i in range(len(items)) if i != j]
+    for i in order:
+        if items[i].get('name', '') == change.get('name', '') and _same(items[i]):
+            items[i]['order_price'] = int(prev.get('order_price') or 0)
+            items[i]['estimate_price'] = int(prev.get('estimate_price') or 0)
+            return 'reverted'
+    return 'changed'
+
+
+def mods_log_snapshot(mods: dict) -> str:
+    """変更履歴（手動修正）の差分記録に使う mods のスナップショット"""
+    return json.dumps(_convert_sets({
+        'overrides': mods.get('overrides', {}),
+        'deleted': mods.get('deleted', set()),
+        'new_items': mods.get('new_items', []),
+    }), ensure_ascii=False, sort_keys=True)
 
 
 def _estimate_summary_json(estimate: Estimate) -> str:
@@ -1989,14 +2158,42 @@ def _summarize_mods_diff(old: dict, new: dict) -> list:
         changes.append(f"明細{k}を削除")
     for k in sorted(old_del - new_del):
         changes.append(f"明細{k}を復元")
-    old_names = [n.get('name', '') for n in old.get('new_items', []) or []]
-    new_names = [n.get('name', '') for n in new.get('new_items', []) or []]
-    for n in new_names:
-        if n not in old_names:
-            changes.append(f"行追加: {n}")
-    for n in old_names:
-        if n not in new_names:
-            changes.append(f"追加行を削除: {n}")
+    old_items = [n for n in old.get('new_items', []) or [] if isinstance(n, dict)]
+    new_items = [n for n in new.get('new_items', []) or [] if isinstance(n, dict)]
+    fields = ('name', 'quantity', 'estimate_price', 'order_price', 'summary', 'unit')
+
+    def _sig(n):
+        return tuple(n.get(f) for f in fields)
+
+    # 追加行を組にする（同じ名前の行が複数あっても1行ずつ数える。2026-11-28 反証）:
+    # ①まったく同じ行 → ②同じ名前の行（中身を直した）→ ③残りは、件数が同じなら順番どおり（名前を直した）
+    pairs, used_o, used_n = [], set(), set()
+    for match in (lambda o, n: _sig(o) == _sig(n), lambda o, n: o.get('name', '') == n.get('name', '')):
+        for ni, n in enumerate(new_items):
+            if ni in used_n:
+                continue
+            oi = next((i for i, o in enumerate(old_items) if i not in used_o and match(o, n)), None)
+            if oi is not None:
+                used_o.add(oi)
+                used_n.add(ni)
+                pairs.append((oi, ni))
+    rest_o = [i for i in range(len(old_items)) if i not in used_o]
+    rest_n = [i for i in range(len(new_items)) if i not in used_n]
+    if len(rest_o) == len(rest_n):
+        pairs.extend(zip(rest_o, rest_n))
+        rest_o, rest_n = [], []
+    for ni in rest_n:
+        changes.append(f"行追加: {new_items[ni].get('name', '')}")
+    for oi in rest_o:
+        changes.append(f"追加行を削除: {old_items[oi].get('name', '')}")
+    for oi, ni in sorted(pairs, key=lambda p: p[1]):
+        o, n = old_items[oi], new_items[ni]
+        if _sig(o) == _sig(n):
+            continue
+        name_txt = (f"{o.get('name', '')} → {n.get('name', '')}" if o.get('name', '') != n.get('name', '')
+                    else n.get('name', ''))
+        changes.append(f"追加行を修正: {name_txt} 数量{n.get('quantity')} "
+                       f"見積単価{int(n.get('estimate_price') or 0):,}円")
     return changes
 
 
@@ -2229,6 +2426,51 @@ def save_item_merge_library(lib: list):
     if _cloud_ok():
         try:
             cloud_store.put(ITEM_MERGE_KEY, lib)
+        except cloud_store.CloudStoreError as exc:
+            _warn_cloud_error(exc)
+
+
+ANDPAD_SPLIT_KEY = "andpad_split_library"   # ANDPAD「明細を分ける」の雛形（全案件共通。2026-11-28 ご指摘）
+
+
+def andpad_split_template_key(work_category: str, item_name: str) -> str:
+    return f"{work_category}|{item_name}"
+
+
+def load_andpad_split_library(fresh: bool = False) -> dict:
+    """「明細を分ける」の雛形 {'工事種別|名称': {'rows': [...], 'property': str, 'updated_at': str}} を読む"""
+    if fresh:
+        st.session_state.pop('_andpad_split_lib', None)
+    if '_andpad_split_lib' in st.session_state:
+        return st.session_state['_andpad_split_lib']
+    result = None
+    if _cloud_ok():
+        try:
+            result = cloud_store.get(ANDPAD_SPLIT_KEY)
+        except cloud_store.CloudStoreError as exc:
+            _warn_cloud_error(exc)
+    if result is None:
+        path = os.path.join(PROJECTS_DIR, "andpad_split_library.json")
+        if os.path.exists(path):
+            with open(path, 'r', encoding='utf-8') as f:
+                result = json.load(f)
+        else:
+            result = {}
+    if not isinstance(result, dict):
+        result = {}
+    st.session_state['_andpad_split_lib'] = result
+    return result
+
+
+def save_andpad_split_library(lib: dict):
+    """「明細を分ける」の雛形を保存（ローカル＋クラウド）"""
+    path = os.path.join(PROJECTS_DIR, "andpad_split_library.json")
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(lib, f, ensure_ascii=False, indent=2)
+    st.session_state['_andpad_split_lib'] = lib
+    if _cloud_ok():
+        try:
+            cloud_store.put(ANDPAD_SPLIT_KEY, lib)
         except cloud_store.CloudStoreError as exc:
             _warn_cloud_error(exc)
 
@@ -2515,7 +2757,7 @@ def persist_project_mods():
     # 手動修正の変更履歴（前回rerun時とのmods差分を記録）
     if 'mods' in data:
         snap_key = f'_mods_logged_{proj_id}'
-        new_snap = json.dumps(_convert_sets(data['mods']), ensure_ascii=False, sort_keys=True)
+        new_snap = mods_log_snapshot(data['mods'])
         old_snap = st.session_state.get(snap_key)
         if old_snap is not None and old_snap != new_snap:
             diff_lines = _summarize_mods_diff(json.loads(old_snap), json.loads(new_snap))
@@ -2989,7 +3231,7 @@ def main():
             st.caption("💾 データ保存: クラウド永続化 有効")
         else:
             st.caption("⚠️ データ保存: 一時保存（再起動で消える場合があります）")
-        st.caption("build 2026-11-22.1")
+        st.caption("build 2026-11-28.1")
 
     # 単価マスタ読み込み
     csv_path = os.path.join(base_dir, "tankamaster_updated.csv")
@@ -3128,28 +3370,41 @@ def main():
         andpad_mods = {}
         set_project_state('andpad_mods', andpad_mods)
     andpad_items_by_key = {it.stable_key: it for it in andpad_budget.items}
+    # 保存時から明細の名称・金額が変わって反映していない修正（黙って消さず、画面で知らせて分け直せるようにする）
+    andpad_stale = {}
+    andpad_orphans = {}     # 明細が見つからない（削除・名称変更などで別の明細になった）保存データ
+    andpad_applied = 0
     for mod_key, amod in list(andpad_mods.items()):
+        if not isinstance(amod, dict):
+            continue
         item = None
         if mod_key in andpad_items_by_key:
             item = andpad_items_by_key[mod_key]
             # 保存時と明細内容が変わっていたら適用しない（誤適用防止）
             if amod.get('item_name') and amod['item_name'] != item.item_name:
+                andpad_orphans[mod_key] = amod
                 continue
             if 'base_total' in amod and amod['base_total'] != item.total_cost:
+                andpad_stale[mod_key] = {'amod': amod, 'item': item}
                 continue
         elif mod_key.isdigit():
             # 旧・位置インデックスキー（旧バージョンの保存データ）
             idx = int(mod_key)
             if idx < len(andpad_budget.items):
                 item = andpad_budget.items[idx]
+        else:
+            andpad_orphans[mod_key] = amod
+            continue
         if item is None:
             continue
+        andpad_applied += 1
 
         if 'allocs' in amod:
             item.allocations = [
                 ANDPADAllocation(
                     vendor=a['vendor'], kind=a['kind'],
                     amount=int(a['amount']), note=a.get('note', ''),
+                    name=a.get('name', '') or '', summary=a.get('summary', '') or '',
                 )
                 for a in amod['allocs']
             ]
@@ -3168,6 +3423,613 @@ def main():
 
     current_pid = st.session_state.get('current_project', '')
 
+    def _render_proposals_review(kp: str = "", default_new_plan: bool = True):
+        """AIが読み取った変更案の確認・修正・反映（打合せ変更タブと、各ページの「AIに指示」で同じもの）。
+
+        kp はウィジェットのキーの前置き（打合せ変更タブは空＝従来のキーのまま。2026-11-28 どのページからでも同じ機能）。
+        """
+        proposals = get_project_state('ai_proposals')
+        if proposals:
+            st.markdown("---")
+            st.markdown(f"##### 抽出された変更案（{len(proposals)}件）— 内容を修正してから反映できます")
+            conf_mark = {'high': '🟢 高', 'medium': '🟡 中', 'low': '🔴 低'}
+            # 提案書由来の変更案は内容の偽装リスクがあるため初期チェックを
+            # 付けない（音声指示のみ高確度を初期チェック）
+            src_now = get_project_state('ai_proposals_src', '')
+            default_check_ok = src_now.startswith(('音声', 'AIへの指示'))   # 自分で話した・打った指示は高確度を初期チェック
+            if not default_check_ok:
+                st.caption("⚠️ 書類から抽出した変更案です。内容をご確認のうえ、反映するものにチェックしてください。")
+            st.caption(
+                "読み取りが正しくない行は、品名・変更後の内容・金額を"
+                "この表で直してから反映してください。"
+                "金額が空欄（0円）の「追加」は見積の行にせず、打合せメモとして変更履歴にのみ記録します。")
+
+            ctype_label = {'price': '単価変更', 'quantity': '数量変更',
+                           'add': '追加', 'remove': '削除', 'spec': '仕様変更'}
+            label_to_ctype = {v: k for k, v in ctype_label.items()}
+            # 表（data_editor）を作り直すための世代番号。全て選択／全て解除や
+            # 変更案の再抽出で +1 して、古い編集状態を引きずらないようにする
+            editor_epoch = int(get_project_state('ai_proposals_epoch', 0) or 0)
+            prop_rows = []
+            for p in proposals:
+                # 変更の種類ごとに数字の読み方を変える（仕様変更のサイズ数字を金額にしない）。
+                # 金額は整数の『金額(円)』、数量は小数のまま『数量』に入れる（30.5m を 30 にしない）
+                init_vals = proposal_table_values(p)
+                prop_rows.append({
+                    '反映': (bool(p['apply']) if isinstance(p.get('apply'), bool)
+                             else bool(default_check_ok and p.get('confidence') == 'high')),
+                    '工事種別': p.get('category', ''),
+                    '品名': p.get('item_name', ''),
+                    '変更の種類': ctype_label.get(p.get('change_type'), '仕様変更'),
+                    '変更後の内容': p.get('proposed', ''),
+                    '金額(円)': init_vals['金額(円)'],
+                    '数量': init_vals['数量'],
+                    '読み取り': conf_mark.get(p.get('confidence'), '⚪'),
+                    '根拠': p.get('reason', ''),
+                })
+            edited_props = st.data_editor(
+                pd.DataFrame(prop_rows),
+                key=f"{kp}prop_editor_{current_pid}_{len(proposals)}_{editor_epoch}",
+                use_container_width=True, hide_index=True,
+                column_config={
+                    '反映': st.column_config.CheckboxColumn('反映', width='small'),
+                    '変更の種類': st.column_config.SelectboxColumn(
+                        '変更の種類', options=list(ctype_label.values()), width='small'),
+                    '金額(円)': st.column_config.NumberColumn(
+                        '金額(円)', min_value=0, step=100, format='localized',
+                        help="単価変更・仕様変更・追加の金額。増減額（差額 +85,000円 など）は空欄のまま反映すると今の単価に足し引きします"),
+                    '数量': st.column_config.NumberColumn(
+                        '数量', min_value=0.0, step=0.01, format='%g', help="数量変更の数量（小数可）"),
+                    '読み取り': st.column_config.TextColumn('読み取り', width='small'),
+                    '根拠': st.column_config.TextColumn('根拠', width='large'),
+                },
+                disabled=['読み取り'],
+            )
+            # 反映チェックの一括操作（2026-08-04 ご指摘）。表で直した品名・金額などを
+            # 変更案へ書き戻してから表を作り直すので、修正内容は失われない
+            bulk_apply = None
+            sel_c1, sel_c2, _sel_sp = st.columns([1, 1, 4])
+            with sel_c1:
+                if st.button("全て選択", key=f"{kp}btn_props_select_all"):
+                    bulk_apply = True
+            with sel_c2:
+                if st.button("全て解除", key=f"{kp}btn_props_clear_all"):
+                    bulk_apply = False
+            if bulk_apply is not None:
+                set_project_state('ai_proposals', merge_proposal_edits(
+                    proposals, edited_props.to_dict('records'), label_to_ctype,
+                    apply_all=bulk_apply))
+                set_project_state('ai_proposals_epoch', editor_epoch + 1)
+                st.rerun()
+
+            checked = []
+            for ri, row in enumerate(edited_props.to_dict('records')):
+                if not row.get('反映'):
+                    continue
+                # 数字の列を触っていなければ、直した内容・種類から読み直す（2026-11-12 反証）
+                checked.append(proposal_from_row(proposals[ri] if ri < len(proposals) else {}, row,
+                                                 label_to_ctype))
+
+            # 反映先: 元の見積を守るため、既定では変更見積（別プラン）を作る
+            st.markdown("")
+            to_new_plan = st.checkbox(
+                "元の見積は変えず、変更見積（別プラン）を作成して反映する",
+                value=default_new_plan,
+                key=(f"{kp}props_to_new_plan_{editor_epoch}" if kp else "props_to_new_plan"),
+                help="ONにすると現在の見積を複製した新しいプランに反映します。"
+                     "元の見積はそのまま残り、案件一覧のツリーで並べて比較できます。")
+            plan_default = f"打合せ変更 {now_jst().strftime('%m/%d %H:%M')}"
+            new_plan_name = st.text_input(
+                "変更見積のプラン名", value=plan_default,
+                key=f"{kp}props_plan_name") if to_new_plan else ""
+
+            col_a, col_b = st.columns([1, 1])
+            with col_a:
+                if st.button(f"選択した{len(checked)}件を反映", type="primary",
+                             disabled=not checked, key=f"{kp}btn_apply_props"):
+                    src = get_project_state('ai_proposals_src', 'AI変更')
+                    src_pid = current_pid
+
+                    # 金額のない「追加」は見積行にせず打合せメモへ回す
+                    to_apply, memos = [], []
+                    for p in checked:
+                        if p['change_type'] == 'add' and not proposal_value('add', p['proposed'], p['amount']):
+                            memos.append(f"{p['item_name']}: {p['proposed'] or p['reason']}")
+                        else:
+                            to_apply.append(p)
+
+                    # 反映先の決定（別プラン or 現在の見積）
+                    if to_new_plan:
+                        persist_project_mods()  # 現在の状態を保存してから複製
+                        target_pid = duplicate_project(
+                            src_pid, st.session_state['projects'],
+                            new_plan_name or plan_default)
+                        st.session_state['current_project'] = target_pid
+                        restore_project_to_session(target_pid)
+                        target_mods = st.session_state.get(f"proj_{target_pid}_mods")
+                        if not target_mods:
+                            target_mods = {'overrides': {}, 'deleted': set(),
+                                           'new_items': []}
+                        if isinstance(target_mods.get('deleted'), list):
+                            target_mods['deleted'] = set(target_mods['deleted'])
+                    else:
+                        target_pid = src_pid
+                        target_mods = mods
+
+                    applied, failed, unread = [], [], []
+                    for p in to_apply:
+                        desc = _apply_ai_proposal(estimate_base, target_mods, p)
+                        if desc:
+                            applied.append(desc)
+                        elif (p.get('change_type') in ('quantity', 'price')
+                              and _find_estimate_item(estimate_base, p.get('category', ''), p.get('item_name', ''))):
+                            # 明細は見つかったが、数字が読めなかった（2026-11-12 反証: 理由を出し分ける）
+                            unread.append(f"{p.get('category', '')}/{p.get('item_name', '')}")
+                        else:
+                            failed.append(f"{p.get('category', '')}/{p.get('item_name', '')}")
+
+                    if applied or memos:
+                        st.session_state[f"proj_{target_pid}_mods"] = target_mods
+                        # 変更履歴フックのスナップショットを先に更新し、
+                        # 「手動修正」としての二重記録を防いだうえで
+                        # 正しい種別（音声変更/提案書反映）で記録する
+                        snap = json.dumps(_convert_sets({
+                            'overrides': target_mods.get('overrides', {}),
+                            'deleted': target_mods.get('deleted', set()),
+                            'new_items': target_mods.get('new_items', []),
+                        }), ensure_ascii=False, sort_keys=True)
+                        st.session_state[f'_mods_logged_{target_pid}'] = snap
+                        persist_project_mods()
+                        if applied:
+                            append_project_changelog(
+                                target_pid, src.split('（')[0], ' / '.join(applied[:10]))
+                        for memo in memos:
+                            append_project_changelog(target_pid, '打合せメモ', memo)
+
+                    # 変更案は複製元・複製先の両方でクリアする
+                    st.session_state[f"proj_{src_pid}_ai_proposals"] = None
+                    st.session_state[f"proj_{src_pid}_ai_transcript"] = ''
+                    st.session_state[f"proj_{target_pid}_ai_proposals"] = None
+                    st.session_state[f"proj_{target_pid}_ai_transcript"] = ''
+                    if failed:
+                        _flash("対象の明細を特定できず反映できなかった変更: " + " / ".join(failed), "warning")
+                    if unread:
+                        _flash("数量・金額を読み取れず反映できなかった変更（表の『数量』『金額(円)』に入れてから反映してください）: "
+                               + " / ".join(unread), "warning")
+                    if memos:
+                        _flash(f"金額のない{len(memos)}件は見積行にせず、打合せメモとして変更履歴に記録しました。", "info")
+                    if applied:
+                        where = (f"変更見積「{new_plan_name or plan_default}」"
+                                 if to_new_plan else "この見積")
+                        _flash(f"{len(applied)}件を{where}に反映しました（変更履歴に記録済み）。")
+                    st.rerun()
+            with col_b:
+                if st.button("変更案をクリア", key=f"{kp}btn_clear_props"):
+                    set_project_state('ai_proposals', None)
+                    st.rerun()
+
+    # ===== どのページからでも「修正・AIへの指示・学習」（2026-11-28 菰田様の差し戻し:
+    #       どのページからでも修正やAIへの指示などができるように同じ機能をつけてください） =====
+    ASSIST_MODE_FIX = "明細を直す・行を追加する"
+    ASSIST_MODE_AI = "AIに指示する"
+    ASSIST_MODE_TEACH = "AIに教える（学習）"
+    TEACH_KIND_FIX = "AIの金額が違う（正しい数量・金額を教える）"
+    TEACH_KIND_EXCLUDE = "不要（AIが計上したが要らない）"
+    TEACH_SCOPE_GLOBAL = "全案件共通（ほかの案件にも「AI要修正」と出て、弊社へ修正依頼として届きます）"
+    TEACH_SCOPE_PROJECT = "この案件のみ"
+
+    def _assist_items(m: dict | None = None) -> dict:
+        """直す・教える対象の明細（見積修正と同じ内容）。キーは元の明細 'cat_idx'／追加した行 'new_j'"""
+        m = mods if m is None else m
+        opts = {}
+        deleted = m.get('deleted', set()) or set()
+        overrides = m.get('overrides', {}) or {}
+        for cat in estimate_base.categories:
+            if cat.no == 22:
+                continue
+            for i, it in enumerate(cat.items):
+                k = f"{cat.no}_{i}"
+                if k in deleted or not it.name:
+                    continue
+                ov = overrides.get(k, {})
+                opts[k] = {'cat_no': cat.no, 'cat_name': cat.name, 'name': ov.get('name', it.name),
+                           'summary': ov.get('summary', it.summary) or '', 'unit': it.unit or '',
+                           'quantity': float(ov.get('quantity', it.quantity) or 0),
+                           'estimate_price': int(ov.get('estimate_price', it.estimate_price) or 0),
+                           'order_price': int(ov.get('order_price', it.order_price) or 0),
+                           'changed': bool(ov), 'is_new': False}
+        for j, new in enumerate(m.get('new_items', []) or []):
+            cat_name = next((c.name for c in estimate_base.categories if c.no == new.get('cat_no')), '')
+            opts[f"new_{j}"] = {'cat_no': new.get('cat_no'), 'cat_name': cat_name, 'name': new.get('name', ''),
+                                'summary': new.get('summary', '') or '', 'unit': new.get('unit', '') or '',
+                                'quantity': float(new.get('quantity') or 0),
+                                'estimate_price': int(new.get('estimate_price') or 0),
+                                'order_price': int(new.get('order_price') or 0),
+                                'changed': True, 'is_new': True}
+        return opts
+
+    def _assist_sig(o: dict) -> str:
+        """明細の今の内容の印。入力欄のキーに付け、どこかで内容が変わったら入力欄を作り直す
+        （Streamlit はキーが同じだと value= を無視するため、古い値で上書きしてしまう。2026-11-28 反証）"""
+        raw = json.dumps([o['name'], o['summary'], o['quantity'], o['estimate_price'], o['order_price']],
+                         ensure_ascii=False)
+        return hashlib.md5(raw.encode('utf-8')).hexdigest()[:8]
+
+    def _assist_label(opts: dict, k: str) -> str:
+        o = opts[k]
+        summ = f"（{o['summary']}）" if o['summary'] else ''
+        mark = "　✚追加した行" if o['is_new'] else ("　✏修正済み" if o['changed'] else '')
+        amount = int(o['quantity'] * o['estimate_price'])
+        return (f"{int(o['cat_no'] or 0):02d} {o['cat_name']} / {o['name']}{summ}　"
+                f"{o['quantity']:g}{o['unit']} × {o['estimate_price']:,}円 = {amount:,}円{mark}")
+
+    def _assist_current_amount(k: str, o: dict) -> int:
+        """今の見積（粗利率調整の後）でのこの明細の金額。実績比較・AI修正依頼と同じ金額で教える"""
+        try:
+            if k.startswith('new_'):
+                j = int(k.split('_')[1])
+                cat_no = o['cat_no']
+                base_cat = next(c for c in estimate_base.categories if c.no == cat_no)
+                kept = [i for i in range(len(base_cat.items)) if f"{cat_no}_{i}" not in (mods.get('deleted') or set())]
+                pos = len(kept) + sum(1 for n in (mods.get('new_items') or [])[:j] if n.get('cat_no') == cat_no)
+            else:
+                cat_no, idx = (int(x) for x in k.split('_'))
+                base_cat = next(c for c in estimate_base.categories if c.no == cat_no)
+                kept = [i for i in range(len(base_cat.items)) if f"{cat_no}_{i}" not in (mods.get('deleted') or set())]
+                pos = kept.index(idx)
+            cur_cat = next(c for c in estimate.categories if c.no == cat_no)
+            return int(cur_cat.items[pos].estimate_amount)
+        except (StopIteration, ValueError, IndexError):
+            return int(o['quantity'] * o['estimate_price'])
+
+    def _assist_saved(msg: str, kind: str = "success"):
+        # 見積修正タブの表・ANDPADの表の編集途中の状態を捨てて、新しい内容で作り直す
+        for sk_ in [sk_ for sk_ in list(st.session_state.keys())
+                    if str(sk_).startswith(("editor_", "andpad_editor_"))]:
+            del st.session_state[sk_]
+        persist_project_mods()   # 変更履歴（手動修正）にも記録される
+        _flash(msg, kind)
+
+    def _assist_register(o: dict, note: dict, lib_entry: dict | None, log_text: str):
+        """「AIに教える」の登録（実績比較の「AIの金額が違う」「不要」と同じ辞書・同じ学習データ）"""
+        key_ = special_note_key(o['cat_name'], o['name'], o['summary'])
+        new_notes = dict(load_project_diff_notes(current_pid))
+        new_notes[key_] = note
+        save_project_diff_notes(current_pid, new_notes)
+        if lib_entry is not None:
+            update_diff_reason_library([{**lib_entry, 'key': note_library_key(key_)}])
+        append_project_changelog(current_pid, 'AIに教える', log_text)
+
+    # パネルのボタンは on_click で処理する（st.rerun() を使うと、後ろのタブの入力状態＝開いたパネル・
+    # 選択・表の未反映の編集が捨てられる。2026-11-28 反証）。コールバックは次の実行の最初に動くので、
+    # 画面全体が直した内容で描かれる
+    def _cb_fix_apply(kp: str, k: str, sig: str, tab_label: str, prop_name_: str):
+        m = get_project_state('mods')
+        o = _assist_items(m).get(k) if m is not None else None
+        if o is None or _assist_sig(o) != sig:
+            _flash("明細の内容がほかの画面で変わったため反映しませんでした。表示し直した内容で、もう一度お試しください。", "warning")
+            return
+        ss = st.session_state
+        new_name = ss.get(f"{kp}fix_name_{k}_{sig}", o['name'])
+        new_name = new_name if (new_name or '').strip() else o['name']     # 全角空白は削らない（名称の照合が外れる）
+        new_summary = ss.get(f"{kp}fix_summary_{k}_{sig}", o['summary']) or ''
+        new_qty = float(ss.get(f"{kp}fix_qty_{k}_{sig}", o['quantity']) or 0)
+        new_est = int(ss.get(f"{kp}fix_est_{k}_{sig}", o['estimate_price']) or 0)
+        if ss.get(f"{kp}fix_link_{k}_{sig}", True):
+            new_ord = (o['order_price'] if new_est == o['estimate_price']
+                       else linked_order_price(o['estimate_price'], o['order_price'], new_est))
+        else:
+            new_ord = int(ss.get(f"{kp}fix_ord_{k}_{sig}", o['order_price']) or 0)
+        new_vals = {'name': new_name, 'summary': new_summary, 'quantity': new_qty,
+                    'estimate_price': new_est, 'order_price': new_ord}
+        if (new_name == o['name'] and new_summary == o['summary'] and abs(new_qty - o['quantity']) < 1e-9
+                and new_est == o['estimate_price'] and new_ord == o['order_price']):
+            _flash("変更がありません。", "info")
+            return
+        if o['is_new']:
+            m['new_items'][int(k.split('_')[1])].update(new_vals)
+        else:
+            ov = dict(m.setdefault('overrides', {}).get(k, {}))
+            ov.update(new_vals)
+            m['overrides'][k] = ov
+        teach = (not o['is_new']) and bool(ss.get(f"{kp}fix_teach_{k}_{sig}"))
+        if teach:
+            q_changed = abs(new_qty - o['quantity']) >= 1e-9
+            fix_cat = '数量拾いの差' if q_changed else ('単価差' if new_est != o['estimate_price'] else 'その他')
+            ai_amt = _assist_current_amount(k, o)
+            base_old = o['quantity'] * o['estimate_price']
+            # 粗利率調整中は AI金額が調整後なので、直した金額も同じ調整をかけた金額で比べる（2026-11-28 反証）
+            ok_amt = (int(round(ai_amt * (new_qty * new_est) / base_old)) if base_old
+                      else int(new_qty * new_est))
+            reason = (f"{tab_label}で修正: 数量 {o['quantity']:g} → {new_qty:g}、"
+                      f"見積単価 {o['estimate_price']:,}円 → {new_est:,}円")
+            note = make_fix_note(fix_cat, reason, 'global', {'AI金額': ai_amt, '実績金額': ok_amt},
+                                 now_jst().strftime('%Y-%m-%d %H:%M'))
+            o_new = {**o, 'name': new_name, 'summary': new_summary}   # 実績比較に出る今の名称で登録する
+            _assist_register(o_new, note, {'item': new_name, 'category': note['category'],
+                                           'reason': note['reason'], 'property': prop_name_,
+                                           'diff': note['diff'], 'scope': 'global', 'fix': True,
+                                           'project_id': current_pid},
+                             f"AIの金額が違うとして登録: {new_name}（{fix_cat}・全案件共通）{reason}")
+        _assist_saved(f"「{new_name}」を直しました" + ("（AIにも教えました）。" if teach else "。"))
+
+    def _cb_fix_delete(k: str, sig: str):
+        m = get_project_state('mods')
+        o = _assist_items(m).get(k) if m is not None else None
+        if o is None or _assist_sig(o) != sig:
+            _flash("明細の内容がほかの画面で変わったため削除しませんでした。表示し直した内容で、もう一度お試しください。", "warning")
+            return
+        if o['is_new']:
+            m['new_items'].pop(int(k.split('_')[1]))
+            _assist_saved(f"追加した行「{o['name']}」を削除しました。")
+        else:
+            if not isinstance(m.get('deleted'), set):
+                m['deleted'] = set(m.get('deleted') or [])
+            m['deleted'].add(k)
+            m.get('overrides', {}).pop(k, None)
+            _assist_saved(f"「{o['name']}」を削除しました（見積修正タブで「削除」のチェックを外すと戻せます）。")
+
+    def _cb_fix_revert(k: str):
+        m = get_project_state('mods')
+        if m is None or k not in (m.get('overrides') or {}):
+            return
+        name_ = m['overrides'][k].get('name', k)
+        m['overrides'].pop(k, None)
+        _assist_saved(f"「{name_}」を元の内容に戻しました。")
+
+    def _cb_add_row(kp: str):
+        ss = st.session_state
+        name_ = ss.get(f"{kp}add_name", '') or ''
+        qty_ = float(ss.get(f"{kp}add_qty", 1.0) or 0)
+        if not name_.strip():
+            _flash("名称を入れてください。", "error")
+            return
+        if qty_ <= 0:
+            _flash("数量を0より大きくしてください。", "error")
+            return
+        est_ = int(ss.get(f"{kp}add_est", 0) or 0)
+        m = get_project_state('mods')
+        if m is None:
+            return
+        m.setdefault('new_items', []).append({
+            'cat_no': int(ss.get(f"{kp}add_cat")), 'name': name_.strip(),
+            'summary': _distinct_summary(ss.get(f"{kp}add_summary", '') or '', name_.strip()),
+            'quantity': qty_, 'unit': (ss.get(f"{kp}add_unit") or '').strip() or '式',
+            'estimate_price': est_, 'order_price': int(linked_order_price(0, 0, est_))})
+        for f_ in ('add_name', 'add_summary', 'add_est'):      # 二重追加を防ぐため入力欄を空に戻す
+            ss.pop(f"{kp}{f_}", None)
+        _assist_saved(f"「{name_.strip()}」を追加しました。")
+
+    def _cb_teach(kp: str, k: str, tab_label: str, prop_name_: str):
+        o = _assist_items(get_project_state('mods') or {}).get(k)
+        if o is None or o['is_new']:
+            return
+        ss = st.session_state
+        kind = ss.get(f"{kp}teach_kind", TEACH_KIND_FIX)
+        teach_note = (ss.get(f"{kp}teach_note", '') or '').strip()
+        scope_ = 'project' if ss.get(f"{kp}teach_scope") == TEACH_SCOPE_PROJECT else 'global'
+        scope_txt = 'この案件のみ' if scope_ == 'project' else '全案件共通'
+        stamp = now_jst().strftime('%Y-%m-%d %H:%M')
+        ai_amt = _assist_current_amount(k, o)
+        if kind == TEACH_KIND_FIX:
+            fix_cat = ss.get(f"{kp}teach_cat", FIX_REASON_OPTIONS[0])
+            ok_amount = int(ss.get(f"{kp}teach_amount_{k}", 0) or 0)
+            ok_amt = ok_amount if ok_amount > 0 else ai_amt
+            note = make_fix_note(fix_cat, teach_note or f"{fix_cat}（{tab_label}から登録）", scope_,
+                                 {'AI金額': ai_amt, '実績金額': ok_amt}, stamp)
+            if ok_amount <= 0:
+                note['diff'] = 0
+            lib_e = (None if scope_ == 'project' else
+                     {'item': o['name'], 'category': note['category'], 'reason': note['reason'],
+                      'property': prop_name_, 'diff': note['diff'], 'scope': scope_, 'fix': True,
+                      'project_id': current_pid})
+            amt_txt = f" 正しい金額 {ok_amt:,}円（AI {ai_amt:,}円）" if ok_amount > 0 else ''
+            _assist_register(o, note, lib_e,
+                             f"AIの金額が違うとして登録: {o['name']}（{note['category']}・{scope_txt}）{amt_txt}"
+                             + (f" 補足: {teach_note}" if teach_note else ''))
+            _flash(f"「{o['name']}」を「AIの金額が違う」（{note['category']}・{scope_txt}）として登録しました。"
+                   + ("弊社へ修正依頼として届きます。" if scope_ != 'project' else ''))
+        else:
+            reason_text = ss.get(f"{kp}teach_reason", EXCLUSION_REASONS[0]) + (f"：{teach_note}" if teach_note else "")
+            note = {'category': EXCLUDED_CATEGORY, 'reason': reason_text, 'scope': scope_,
+                    'diff': ai_amt, 'updated_at': stamp}
+            _assist_register(o, note, {'item': o['name'], 'category': EXCLUDED_CATEGORY,
+                                       'reason': reason_text, 'property': prop_name_,
+                                       'diff': ai_amt, 'scope': scope_, 'project_id': current_pid},
+                             f"不要（除外）として登録: {o['name']}（{reason_text}・{scope_txt}）")
+            _flash(f"「{o['name']}」を「不要（除外）」として登録しました（{reason_text}）。")
+
+    def _cb_teach_undo(k: str, prop_name_: str):
+        o = _assist_items(get_project_state('mods') or {}).get(k)
+        if o is None:
+            return
+        key_ = special_note_key(o['cat_name'], o['name'], o['summary'])
+        new_notes = dict(load_project_diff_notes(current_pid))
+        new_notes.pop(key_, None)
+        save_project_diff_notes(current_pid, new_notes)
+        withdrawn = library_keys_to_withdraw([key_], new_notes)
+        if withdrawn:
+            st.session_state.pop('_diff_lib', None)
+            lib_now = load_diff_reason_library()
+            lib_new = diff_library_remove(lib_now, withdrawn, prop_name_)
+            if lib_new != lib_now:
+                save_diff_reason_library(lib_new)
+        append_project_changelog(current_pid, 'AIに教える', f"登録を取り下げ: {o['name']}")
+        _flash(f"「{o['name']}」の登録を取り下げました。")
+
+    def _render_assist_panel(tab_id: str, tab_label: str):
+        kp = f"assist_{tab_id}_"
+        with st.container(border=True):
+            open_key = f"assist_open_{tab_id}"
+            keep_widget_state(open_key)
+            is_open = st.toggle("✏️ 修正・AIへの指示・学習（どのページからでも同じ機能が使えます）", key=open_key)
+            remember_widget_state(open_key)
+            if not is_open:
+                return
+            pinfo_ = st.session_state.get('projects', {}).get(current_pid, {})
+            st.caption(f"対象の見積: {pinfo_.get('name', current_pid)}　— ここで直した内容は見積修正・見積明細・"
+                       "ANDPAD材工分離などすべてのページに反映され、変更履歴に記録されます。")
+            mode_opts = [ASSIST_MODE_FIX, ASSIST_MODE_AI, ASSIST_MODE_TEACH]
+            keep_widget_state(f"{kp}mode", mode_opts)
+            mode = st.radio("やること", mode_opts, horizontal=True, key=f"{kp}mode")
+            remember_widget_state(f"{kp}mode")
+            opts = _assist_items()
+            prop_name_ = pinfo_.get('name', '')
+            if mode == ASSIST_MODE_FIX:
+                sub_opts = ["今の明細を直す", "行を追加する"]
+                keep_widget_state(f"{kp}fix_sub", sub_opts)
+                sub = st.radio("直し方", sub_opts, horizontal=True, key=f"{kp}fix_sub",
+                               label_visibility="collapsed")
+                remember_widget_state(f"{kp}fix_sub")
+                if sub == "今の明細を直す":
+                    if not opts:
+                        st.info("直せる明細がありません。")
+                        return
+                    fix_labels = dedup_labels(list(opts), lambda x: _assist_label(opts, x))
+                    keep_widget_state(f"{kp}fix_item", list(opts))
+                    k = st.selectbox("直す明細（名前の一部を入れると絞り込めます）", list(opts),
+                                     format_func=lambda x: fix_labels[x], key=f"{kp}fix_item")
+                    remember_widget_state(f"{kp}fix_item")
+                    o = opts[k]
+                    sig = _assist_sig(o)
+                    n1, n2 = st.columns(2)
+                    n1.text_input("名称", value=o['name'], key=f"{kp}fix_name_{k}_{sig}")
+                    n2.text_input("摘要", value=o['summary'], key=f"{kp}fix_summary_{k}_{sig}")
+                    c1, c2, c3 = st.columns(3)
+                    # 値引き・捻出などマイナスの明細があるので、単価に下限は付けない（2026-11-28 レビュー）
+                    new_qty = c1.number_input(f"数量（{o['unit']}）" if o['unit'] else "数量",
+                                              min_value=min(0.0, float(o['quantity'])),
+                                              value=float(o['quantity']), step=0.01, format="%.2f",
+                                              key=f"{kp}fix_qty_{k}_{sig}")
+                    new_est = c2.number_input("見積単価（円）", value=int(o['estimate_price']), step=100,
+                                              key=f"{kp}fix_est_{k}_{sig}")
+                    link = st.checkbox("原価（発注単価）を見積単価に連動させる（今の粗利率のまま）", value=True,
+                                       key=f"{kp}fix_link_{k}_{sig}")
+                    if link:
+                        new_ord = (o['order_price'] if int(new_est) == o['estimate_price']
+                                   else linked_order_price(o['estimate_price'], o['order_price'], int(new_est)))
+                        c3.metric("原価（発注単価）", f"{new_ord:,}円")
+                    else:
+                        new_ord = int(c3.number_input("原価（発注単価・円）", value=int(o['order_price']),
+                                                      step=100, key=f"{kp}fix_ord_{k}_{sig}"))
+                    st.caption(f"金額: {int(o['quantity'] * o['estimate_price']):,}円 → "
+                               f"{int(float(new_qty) * int(new_est)):,}円（原価 {int(o['quantity'] * o['order_price']):,}円 → "
+                               f"{int(float(new_qty) * new_ord):,}円）")
+                    if not o['is_new']:
+                        st.checkbox("この修正をAIに教える（全案件共通の「AIの金額が違う」として登録し、弊社へ修正依頼として届きます）",
+                                    key=f"{kp}fix_teach_{k}_{sig}")
+                    del_ok = True
+                    if o['is_new']:
+                        del_ok = st.checkbox("この追加した行を削除する（削除すると元に戻せません）",
+                                             key=f"{kp}fix_delconfirm_{k}_{sig}")
+                    b1, b2, b3 = st.columns(3)
+                    b1.button("この内容で直す", key=f"{kp}fix_apply", type="primary",
+                              on_click=_cb_fix_apply, args=(kp, k, sig, tab_label, prop_name_))
+                    b2.button("この明細を削除", key=f"{kp}fix_delete", disabled=not del_ok,
+                              on_click=_cb_fix_delete, args=(k, sig))
+                    if not o['is_new'] and o['changed']:
+                        b3.button("この明細を元に戻す", key=f"{kp}fix_revert", on_click=_cb_fix_revert, args=(k,))
+                else:
+                    cat_opts = [c for c in estimate_base.categories if c.no != 22]
+                    st.selectbox("追加する工事種別", [c.no for c in cat_opts],
+                                 format_func=lambda no: next(f"{c.no:02d} {c.name}" for c in cat_opts if c.no == no),
+                                 key=f"{kp}add_cat")
+                    a1, a2 = st.columns(2)
+                    a1.text_input("名称", key=f"{kp}add_name", placeholder="例: カーポート")
+                    a2.text_input("摘要", key=f"{kp}add_summary", placeholder="例: 2台用")
+                    a3, a4, a5 = st.columns(3)
+                    a3.number_input("数量", min_value=0.0, value=1.0, step=0.01, format="%.2f", key=f"{kp}add_qty")
+                    a4.text_input("単位", value="式", key=f"{kp}add_unit")
+                    add_est = a5.number_input("見積単価（円）", value=0, step=100, key=f"{kp}add_est")
+                    st.caption(f"原価（発注単価）は粗利33%で {linked_order_price(0, 0, int(add_est)):,}円 にします"
+                               "（あとから見積修正タブで直せます）。")
+                    st.button("この行を追加", key=f"{kp}add_apply", type="primary", on_click=_cb_add_row, args=(kp,))
+            elif mode == ASSIST_MODE_AI:
+                try:
+                    import ai_client as _ai
+                except Exception as exc:
+                    st.warning(f"AIモジュールを読み込めませんでした: {exc}")
+                    return
+                caps_ = _ai.ai_capabilities()
+                if not caps_.get('text'):
+                    st.info("AI機能を使うには ANTHROPIC_API_KEY の設定が必要です。")
+                    return
+                text_key = f"{kp}ai_text"
+                if caps_.get('transcribe') and hasattr(st, 'audio_input'):
+                    mic_ = st.audio_input("マイクで指示（話した内容を文字にします）", key=f"{kp}ai_mic")
+                    if mic_ is not None and st.button("話した内容を文字にする", key=f"{kp}ai_transcribe"):
+                        audio_ = mic_.read()
+                        if len(audio_) > 25 * 1024 * 1024:
+                            st.error(f"音声が大きすぎます（{len(audio_) / 1024 / 1024:.0f}MB）。文字起こしは25MBまでです。")
+                        else:
+                            try:
+                                with st.spinner("文字起こし中..."):
+                                    st.session_state[text_key] = _ai.transcribe_audio(audio_, "mic.wav")
+                            except Exception as exc:
+                                st.error(f"文字起こしに失敗しました: {exc}")
+                pending = get_project_state('ai_proposals')
+                if pending:
+                    st.warning(f"未反映の変更案が{len(pending)}件あります（{get_project_state('ai_proposals_src', '')}）。"
+                               "新しく読み取ると置き換わります。先に下で反映するか「変更案をクリア」してください。")
+                instr = st.text_area("AIへの指示", key=text_key, height=90,
+                                     placeholder="例: キッチンの見積単価を150万円に／エアコンを2台に減らして／カーポート2台用を追加 30万円")
+                if st.button("AIに読み取らせる", key=f"{kp}ai_parse", type="primary"):
+                    if not (instr or '').strip():
+                        st.error("指示を入れてください。")
+                    else:
+                        try:
+                            with st.spinner("指示を読み取り中..."):
+                                props_ = _ai.parse_voice_command(instr, _estimate_summary_json(estimate))
+                            if not props_:
+                                # 何も読み取れなかったときは、未反映の変更案を消さない（2026-11-28 反証）
+                                st.info("この指示から見積の変更点を特定できませんでした。言い方を変えてお試しください。")
+                            else:
+                                set_project_state('ai_proposals', props_)
+                                set_project_state('ai_proposals_epoch',
+                                                  int(get_project_state('ai_proposals_epoch', 0) or 0) + 1)
+                                set_project_state('ai_proposals_src', f"AIへの指示（{tab_label}）")
+                        except Exception as exc:
+                            st.error(f"読み取りに失敗しました: {exc}")
+                st.caption("読み取った変更案は下に出ます。内容を確かめて「反映」してください（打合せ変更タブと同じ変更案です。"
+                           "自分で入れた指示は既定でこの見積を直し、提案書から読んだ変更案は別プランに反映します）。")
+                # 提案書から読んだ変更案は、打合せ変更タブと同じく既定で別プランへ（元の見積を守る）
+                _render_proposals_review(
+                    kp, default_new_plan=str(get_project_state('ai_proposals_src', '') or '').startswith('提案書'))
+            else:
+                t_opts = {k_: v_ for k_, v_ in opts.items() if not v_['is_new']}   # 追加した行はAIの計上ではない
+                if not t_opts:
+                    st.info("教えられる明細がありません。")
+                    return
+                teach_labels = dedup_labels(list(t_opts), lambda x: _assist_label(t_opts, x))
+                keep_widget_state(f"{kp}teach_item", list(t_opts))
+                k = st.selectbox("教える明細（AIが計上した明細）", list(t_opts),
+                                 format_func=lambda x: teach_labels[x], key=f"{kp}teach_item")
+                remember_widget_state(f"{kp}teach_item")
+                o = t_opts[k]
+                key_ = special_note_key(o['cat_name'], o['name'], o['summary'])
+                existing = load_project_diff_notes(current_pid).get(key_)
+                if isinstance(existing, dict) and existing.get('category'):
+                    label_ = (fix_note_label(existing) if existing.get('fix')
+                              else f"{existing.get('category')}（{'この案件' if existing.get('scope') == 'project' else '全案件'}）")
+                    st.info(f"登録済み: {label_}　{existing.get('reason', '')}")
+                kind = st.radio("教える内容", [TEACH_KIND_FIX, TEACH_KIND_EXCLUDE], horizontal=True, key=f"{kp}teach_kind")
+                if kind == TEACH_KIND_FIX:
+                    t1, t2 = st.columns(2)
+                    t1.selectbox("違いの種類", FIX_REASON_OPTIONS, key=f"{kp}teach_cat")
+                    t2.number_input("正しい金額（円・わからなければ0のまま）", value=0, step=1000,
+                                    key=f"{kp}teach_amount_{k}")
+                else:
+                    st.selectbox("不要の理由", EXCLUSION_REASONS, key=f"{kp}teach_reason")
+                st.text_input("補足（任意）", key=f"{kp}teach_note",
+                              placeholder="例: 共通仮設は敷地条件で毎回違う／平屋のため2階分は不要")
+                st.radio("範囲", [TEACH_SCOPE_GLOBAL, TEACH_SCOPE_PROJECT], key=f"{kp}teach_scope")
+                tb1, tb2 = st.columns(2)
+                tb1.button("AIに教える", key=f"{kp}teach_apply", type="primary",
+                           on_click=_cb_teach, args=(kp, k, tab_label, prop_name_))
+                if isinstance(existing, dict):
+                    tb2.button("この登録を取り下げる", key=f"{kp}teach_undo",
+                               on_click=_cb_teach_undo, args=(k, prop_name_))
+
     # タブ構成（案件一覧を先頭に追加）
     (tab_proj, tab1, tab_mod, tab2, tab3, tab4,
      tab_actual, tab_meeting, tab_equip, tab_master, tab_pdf, tab_history, tab_fb) = st.tabs([
@@ -3177,10 +4039,12 @@ def main():
 
     # ===== 案件一覧タブ =====
     with tab_proj:
+        _render_assist_panel("proj", "案件一覧")
         _render_project_list_tab(projects, restore_project_to_session)
 
     # ===== タブ1: 見積概要 =====
     with tab1:
+        _render_assist_panel("summary", "見積概要")
         st.markdown(f"**物件名：** {cad_data.property_name}　／　"
                     f"**構造：** {cad_data.structure}　／　"
                     f"**日付：** {cad_data.date}")
@@ -3344,6 +4208,7 @@ def main():
 
     # ===== 見積修正タブ =====
     with tab_mod:
+        _render_assist_panel("mod", "見積修正")
         st.markdown("#### 見積修正入力")
         st.markdown(
             '<div class="warning-box">お客様からの修正依頼をここで入力してください。'
@@ -3661,6 +4526,7 @@ def main():
 
     # ===== タブ2: 見積明細 =====
     with tab2:
+        _render_assist_panel("detail", "見積明細")
         st.markdown("#### 見積明細書")
 
         # 工事種別フィルター
@@ -3717,6 +4583,7 @@ def main():
 
     # ===== タブ3: ANDPAD材工分離 =====
     with tab3:
+        _render_assist_panel("andpad", "ANDPAD材工分離")
         # 2026-11-19 ご指摘: 発注先別集計／工事種別別集計／明細一覧（編集可）に分けず1ページに。
         # 発注先（■）の行の下に明細行、合計行と総合計、列ごとのコピー（合計行は含めない）、カンマ区切り、この画面で修正
         st.markdown("#### ANDPAD工務予算 ― 材工分離")
@@ -3773,11 +4640,19 @@ def main():
                     new_allocs = [{'vendor': base.vendor if base else orig_item.vendor,
                                    'kind': base.kind if base else '材', 'amount': 0, 'note': ''}]
                 # 金額0の配分は比較から除外（幽霊修正の防止）
-                orig_sig = sorted((a.vendor, a.kind, a.amount) for a in orig_item.allocations if a.amount != 0)
-                new_sig = sorted((a['vendor'], a['kind'], a['amount']) for a in new_allocs if a['amount'] != 0)
-                if new_sig != orig_sig:
+                # 分けた行の名称・摘要も比べる（分けた明細の金額を元に戻しても、分けた形は残す）
+                orig_sig = sorted((a.vendor, a.kind, a.amount, a.name or '', a.summary or '')
+                                  for a in orig_item.allocations if a.amount != 0)
+                new_sig = sorted((a['vendor'], a['kind'], a['amount'], a.get('name', ''), a.get('summary', ''))
+                                 for a in new_allocs if a['amount'] != 0)
+                prev_change = (andpad_mods.get(mod_key) or {}).get('est_change') \
+                    if isinstance(andpad_mods.get(mod_key), dict) else None
+                if new_sig != orig_sig or prev_change:
+                    # 「明細を分ける」で合計を変えた記録は引き継ぐ（分ける前に戻すで見積も戻せるように）
                     andpad_mods[mod_key] = {'allocs': new_allocs, 'item_name': orig_item.item_name,
                                             'base_total': orig_item.total_cost}
+                    if prev_change:
+                        andpad_mods[mod_key]['est_change'] = prev_change
                 else:
                     andpad_mods.pop(mod_key, None)
                 andpad_mods.pop(str(g_idx), None)   # 旧・位置インデックスキーの残骸は掃除
@@ -3786,13 +4661,276 @@ def main():
             _flash("材工分離の変更を適用しました。")
             st.rerun()
         if ab2.button("全ての修正をリセット", key="andpad_reset_all", type="secondary", disabled=not andpad_mods):
+            # 「明細を分ける」で合計を変えたときは、見積の原価・見積単価も元に戻す
+            reverted, kept = [], []
+            for amod_ in andpad_mods.values():
+                res_ = revert_estimate_change(mods, amod_.get('est_change')) if isinstance(amod_, dict) else ''
+                if res_ == 'reverted':
+                    reverted.append(amod_['est_change'].get('name', ''))
+                elif res_ == 'changed':
+                    kept.append(amod_['est_change'].get('name', ''))
             set_project_state('andpad_mods', {})
-            for k in [k for k in list(st.session_state.keys()) if k.startswith("andpad_editor_")]:
+            for k in [k for k in list(st.session_state.keys()) if k.startswith(("andpad_editor_", "editor_"))]:
                 del st.session_state[k]
-            _flash("材工分離の修正を全てリセットしました。")
+            st.session_state[f'_mods_logged_{current_pid}'] = mods_log_snapshot(mods)
+            persist_project_mods()
+            append_project_changelog(current_pid, '手動修正', "ANDPAD材工分離: 全ての修正をリセット"
+                                     + (f"（見積の原価も元に戻す: {'、'.join(reverted)}）" if reverted else ''))
+            _flash("材工分離の修正を全てリセットしました。"
+                   + (f"見積の原価・見積単価も元に戻しました（{'、'.join(reverted)}）。" if reverted else '')
+                   + (f"{'、'.join(kept)} の見積はその後変わっているため、そのままにしました。" if kept else ''))
             st.rerun()
-        if andpad_mods:
-            ab3.info(f"{len(andpad_mods)} 件の材工修正が適用されています。")
+        if andpad_applied:
+            ab3.info(f"{andpad_applied} 件の材工修正が適用されています。")
+        if andpad_stale:
+            st.warning(
+                f"保存した材工修正・分け方のうち {len(andpad_stale)}件を反映していません"
+                "（保存したあとで、見積の原価や名称が変わったため）: "
+                + "、".join(f"{v['item'].item_name}（保存時 {int(v['amod'].get('base_total', 0) or 0):,}円 → "
+                           f"今 {int(v['item'].total_cost):,}円）" for v in andpad_stale.values())
+                + "。下の「✂ 明細を分ける」で今の金額に合わせて分け直すか、「保存した分け方を捨てる」を押してください。")
+        if andpad_orphans:
+            st.warning(
+                f"保存した材工修正・分け方のうち {len(andpad_orphans)}件は、明細が見つからないため反映していません"
+                "（前の明細の削除や名称の変更で、明細の並びが変わったため）: "
+                + "、".join(f"{v.get('item_name') or k}（合計 {int(v.get('base_total', 0) or 0):,}円）"
+                           for k, v in andpad_orphans.items())
+                + "。必要なら「✂ 明細を分ける」で分け直してください。")
+            if st.button("見つからない明細の分け方を捨てる（合計を変えていた見積も元に戻す）", key="andpad_orphan_discard"):
+                reverted_ = []
+                for ok_, amod_ in andpad_orphans.items():
+                    if revert_estimate_change(mods, amod_.get('est_change')) == 'reverted':
+                        reverted_.append(amod_['est_change'].get('name', ''))
+                    andpad_mods.pop(ok_, None)
+                set_project_state('andpad_mods', andpad_mods)
+                for k in [k for k in list(st.session_state.keys()) if k.startswith(("andpad_editor_", "editor_"))]:
+                    del st.session_state[k]
+                st.session_state[f'_mods_logged_{current_pid}'] = mods_log_snapshot(mods)
+                names_ = "、".join(v.get('item_name') or k for k, v in andpad_orphans.items())
+                append_project_changelog(current_pid, '手動修正', f"ANDPAD材工分離: 見つからない明細の分け方を捨てました（{names_}）"
+                                         + (f"（見積の原価も元に戻す: {'、'.join(reverted_)}）" if reverted_ else ''))
+                persist_project_mods()
+                _flash(f"見つからない明細の分け方を捨てました（{names_}）。"
+                       + (f"見積の原価・見積単価も元に戻しました（{'、'.join(reverted_)}）。" if reverted_ else ''))
+                st.rerun()
+
+        # ===== 明細を分ける（2026-11-28 菰田様: ●共通仮設工事 は複数明細の合算。行を追加して合計を明細ごとに分けたい） =====
+        with st.expander("✂ 明細を分ける（行を追加して、合計金額を明細ごとに分ける）", expanded=True):
+            st.caption("共通仮設工事のように、1つの明細が複数の明細の合計になっているときに使います。"
+                       "下の表で行を追加して名称・摘要・発注先・材料費・施工費を入れ、「この分け方で反映」を押すと、"
+                       "上の表・ANDPAD貼り付け用・CSVに分けた行で出ます。")
+            split_orig_by_key = {it.stable_key: it for it in convert_to_andpad(estimate).items}
+            split_cur_by_key = {it.stable_key: it for it in andpad_budget.items}
+            split_keys = [it.stable_key for it in andpad_budget.items if it.stable_key in split_orig_by_key]
+            if not split_keys:
+                st.info("分けられる明細がありません。")
+            else:
+                def _split_label(k):
+                    it = split_cur_by_key[k]
+                    mark = ("　⚠保存した分け方を反映していません" if k in andpad_stale
+                            else "　✂分けています" if any(a.name for a in it.allocations) else "")
+                    summ = f"（{it.summary}）" if it.summary else ""
+                    return f"{it.work_category} / {it.item_name}{summ}　{it.total_cost:,}円{mark}"
+                default_split = next((k for k in split_keys if k in andpad_stale),
+                                     next((k for k in split_keys if has_split_example(split_cur_by_key[k])), split_keys[0]))
+                split_labels = dedup_labels(split_keys, _split_label)
+                # 選択は st.rerun() でも消えないように控えから戻す（index= は使わず、無い・選べない値のときだけ既定にする）
+                keep_widget_state("andpad_split_item", split_keys)
+                if st.session_state.get("andpad_split_item") not in split_keys:
+                    st.session_state["andpad_split_item"] = default_split
+                sk = st.selectbox("分ける明細", split_keys, key="andpad_split_item",
+                                  format_func=lambda x: split_labels[x])
+                remember_widget_state("andpad_split_item")
+                cur_it, orig_it = split_cur_by_key[sk], split_orig_by_key[sk]
+                orig_total = int(orig_it.total_cost)
+                try:
+                    split_child = int(sk.split('_')[1])
+                except (IndexError, ValueError):
+                    split_child = None
+                if split_child is not None and '物件別設定' in str(prices.get(split_child, {}).get('note', '')):
+                    st.warning("この明細は数量データ（CAD）からは出ない項目です（積算で手入力している部分）。"
+                               f"金額 {orig_total:,}円 は単価マスタの参考額（※物件別設定・過去の物件の金額）なので、"
+                               "この物件の金額に合わせて直してください。")
+                gen_key = f"_andpad_split_gen_{current_pid}_{sk}"
+                pre_key = f"_andpad_split_rows_{current_pid}_{sk}"
+                split_gen = st.session_state.get(gen_key, 0)
+                split_lib = load_andpad_split_library()
+                tpl_key = andpad_split_template_key(cur_it.work_category, cur_it.item_name)
+                tpl = split_lib.get(tpl_key) if isinstance(split_lib.get(tpl_key), dict) else None
+                sb1, sb2, _sb3 = st.columns([1, 1, 1])
+                if has_split_example(cur_it) and sb1.button("別表の例から行を入れる", key="andpad_split_example"):
+                    st.session_state[pre_key] = split_example_rows(cur_it)
+                    st.session_state[gen_key] = split_gen + 1
+                    st.rerun()
+                if tpl and tpl.get('rows') and sb2.button("保存した雛形から行を入れる", key="andpad_split_template"):
+                    st.session_state[pre_key] = template_rows(tpl['rows'])
+                    st.session_state[gen_key] = split_gen + 1
+                    st.rerun()
+                if tpl and tpl.get('rows'):
+                    st.caption(f"保存した雛形: {tpl.get('property') or '（物件名なし）'} で保存"
+                               f"（{tpl.get('updated_at', '')}・{len(tpl['rows'])}行）")
+                if has_split_example(cur_it):
+                    st.caption("別表の例の金額（参考・物件ごとに違います）: " + " ／ ".join(
+                        f"{v} {amt:,}円" for v, amt in KYOTSU_KASETSU_EXAMPLE_AMOUNTS))
+                stale_ = andpad_stale.get(sk)
+                if stale_:
+                    st.info(f"保存した分け方（保存時の合計 {int(stale_['amod'].get('base_total', 0) or 0):,}円）を表に入れています。"
+                            f"「この分け方で反映」で今の金額 {orig_total:,}円 に合わせて分け直せます。")
+                    if st.button("保存した分け方を捨てる", key="andpad_split_discard"):
+                        amod_ = andpad_mods.pop(sk, None)
+                        # 「分ける前に戻す」と同じく、合計を変えていたら見積の単価・原価も分ける前に戻す
+                        res_ = revert_estimate_change(mods, amod_.get('est_change')) if isinstance(amod_, dict) else ''
+                        set_project_state('andpad_mods', andpad_mods)
+                        st.session_state.pop(pre_key, None)
+                        st.session_state[gen_key] = split_gen + 1
+                        for k in [k for k in list(st.session_state.keys())
+                                  if k.startswith(("andpad_editor_", "editor_"))]:
+                            del st.session_state[k]
+                        st.session_state[f'_mods_logged_{current_pid}'] = mods_log_snapshot(mods)
+                        append_project_changelog(current_pid, '手動修正',
+                                                 f"ANDPAD材工分離: {orig_it.item_name} の保存した分け方を捨てました"
+                                                 + ("（見積の原価・見積単価も元に戻す）" if res_ == 'reverted' else ''))
+                        persist_project_mods()
+                        _flash(f"「{orig_it.item_name}」の保存した分け方を捨てました。"
+                               + ("見積の原価・見積単価も分ける前に戻しました。" if res_ == 'reverted' else '')
+                               + ("見積の原価はその後変わっているため、そのままにしました。" if res_ == 'changed' else ''))
+                        st.rerun()
+                if st.session_state.get(pre_key):
+                    split_rows = st.session_state[pre_key]
+                elif stale_ and stale_['amod'].get('allocs'):
+                    saved_it = copy.copy(cur_it)
+                    saved_it.allocations = [ANDPADAllocation(vendor=a.get('vendor', ''), kind=a.get('kind', '工'),
+                                                             amount=int(a.get('amount') or 0), note=a.get('note', ''),
+                                                             name=a.get('name', '') or '',
+                                                             summary=a.get('summary', '') or '')
+                                            for a in stale_['amod']['allocs']]
+                    split_rows = split_editor_rows(saved_it)
+                else:
+                    split_rows = split_editor_rows(cur_it)
+                edited_split = st.data_editor(
+                    pd.DataFrame(split_rows, columns=SPLIT_COLUMNS),
+                    key=f"andpad_split_editor_{sk}_{split_gen}", num_rows="dynamic",
+                    use_container_width=True, hide_index=True,
+                    column_config={
+                        '名称': st.column_config.TextColumn('名称', width='medium'),
+                        '摘要': st.column_config.TextColumn('摘要', width='medium'),
+                        '発注先': st.column_config.TextColumn('発注先（細目工種）', width='medium',
+                                                              help="空欄なら元の発注先"),
+                        '材料費': st.column_config.NumberColumn('材料費', format='localized', min_value=0, step=1),
+                        '施工費': st.column_config.NumberColumn('施工費', format='localized', min_value=0, step=1),
+                    },
+                )
+                split_records = edited_split.to_dict('records')
+                entered_total = sum(max(0, _int_or_zero(r.get('材料費'))) + max(0, _int_or_zero(r.get('施工費')))
+                                    for r in split_records)
+                sm1, sm2, sm3 = st.columns(3)
+                sm1.metric("元の金額（見積の原価）", f"¥{orig_total:,}")
+                sm2.metric("入れた合計", f"¥{entered_total:,}")
+                sm3.metric("差（元の金額−入れた合計）", f"¥{orig_total - entered_total:,}")
+                SPLIT_MODE_FIT = "合計は元の金額のまま（差額は元の明細の行で調整）"
+                SPLIT_MODE_CHANGE = "合計を入れた金額に変える（見積の原価・見積単価も直す）"
+                keep_widget_state("andpad_split_mode", [SPLIT_MODE_FIT, SPLIT_MODE_CHANGE])
+                split_mode = st.radio("合計の扱い", [SPLIT_MODE_FIT, SPLIT_MODE_CHANGE], key="andpad_split_mode",
+                                      horizontal=True)
+                remember_widget_state("andpad_split_mode")
+                if split_mode == SPLIT_MODE_FIT and orig_total != entered_total and split_records:
+                    ti_ = split_adjust_target(split_records, orig_it)
+                    st.caption(f"差額 {orig_total - entered_total:+,}円は {ti_ + 1}行目"
+                               f"「{split_records[ti_].get('名称') or orig_it.item_name}」の金額で調整します。")
+                if orig_total < 0:
+                    st.info("マイナスの明細（値引き・捻出など）は分けられません。")
+                save_tpl = st.checkbox("この分け方を雛形として保存する（ほかの案件でも「保存した雛形から行を入れる」で使えます）",
+                                       key="andpad_split_save_template")
+                sa1, sa2, _sa3 = st.columns([1, 1, 1])
+                if sa1.button("この分け方で反映", key="andpad_split_apply", type="primary"):
+                    fit = split_mode == SPLIT_MODE_FIT
+                    fitted, split_err, _diff = split_rows_fitted(split_records, orig_it, orig_total, fit)
+                    if split_err:
+                        st.error(split_err)
+                    else:
+                        new_allocs = fitted_rows_to_allocs(fitted)
+                        new_total = sum(a['amount'] for a in new_allocs)
+                        base_total, est_desc = orig_total, ''
+                        prior_amod = andpad_mods.get(sk) if isinstance(andpad_mods.get(sk), dict) else {}
+                        est_change = prior_amod.get('est_change')    # 合計を変えた記録は引き継ぐ（戻すときに使う）
+                        mods_backup = copy.deepcopy(mods)
+                        if not fit and new_total != orig_total:
+                            res = set_estimate_order_total(estimate_base, mods, sk, new_total, prior_change=est_change)
+                            if res is None:
+                                if sk.startswith("22_"):
+                                    st.error("管理費は見積の合計から自動で計算し直すため、合計を変えられません。"
+                                             "「合計は元の金額のまま」を選んでください。")
+                                else:
+                                    st.error("見積の明細が見つからないため、合計を変えられません。"
+                                             "「合計は元の金額のまま」を選ぶか、見積修正タブで原価を直してください。")
+                                new_allocs = None
+                            else:
+                                base_total, est_desc, est_change = res
+                                # 数量が1でない明細は単価の丸めで数円ずれるので、いちばん大きい行で合わせる
+                                round_diff = int(base_total) - new_total
+                                big = max(range(len(new_allocs)), key=lambda i_: new_allocs[i_]['amount'])
+                                if int(base_total) <= 0 or new_allocs[big]['amount'] + round_diff < 0:
+                                    st.error("この合計は単価に直せません（数量で割ると0円以下になります）。金額を見直してください。")
+                                    mods.clear()
+                                    mods.update(mods_backup)
+                                    new_allocs = None
+                                else:
+                                    new_allocs[big]['amount'] += round_diff
+                        if new_allocs is not None:
+                            andpad_mods[sk] = {'allocs': new_allocs, 'item_name': orig_it.item_name,
+                                               'base_total': int(base_total)}
+                            if est_change:
+                                andpad_mods[sk]['est_change'] = est_change
+                            andpad_mods.pop(str(andpad_budget.items.index(cur_it)), None)
+                            set_project_state('andpad_mods', andpad_mods)
+                            if save_tpl:
+                                lib_new = dict(load_andpad_split_library(fresh=True))
+                                lib_new[tpl_key] = {
+                                    'rows': template_rows(fitted),
+                                    'property': st.session_state['projects'].get(current_pid, {}).get('name', ''),
+                                    'project_id': current_pid,
+                                    'updated_at': now_jst().strftime('%Y-%m-%d %H:%M'),
+                                }
+                                save_andpad_split_library(lib_new)
+                            parts = " / ".join(f"{r['名称']}{('（' + r['摘要'] + '）') if r['摘要'] else ''}"
+                                               f" {r['発注先']} {r['材料費'] + r['施工費']:,}円"
+                                               for r in fitted if r['材料費'] + r['施工費'] > 0)
+                            append_project_changelog(
+                                current_pid, '手動修正',
+                                f"ANDPAD材工分離: {orig_it.item_name} を {len([r for r in fitted if r['材料費'] + r['施工費'] > 0])}行に分けました"
+                                f"（合計 {int(base_total):,}円）: {parts}"
+                                + (f"（見積も合わせて変更: {est_desc}）" if est_desc else '')
+                                + ("（雛形として保存）" if save_tpl else ''))
+                            st.session_state.pop(pre_key, None)
+                            st.session_state[gen_key] = split_gen + 1
+                            for k in [k for k in list(st.session_state.keys())
+                                      if k.startswith(("andpad_editor_", "editor_"))]:
+                                del st.session_state[k]
+                            # 見積の変更は上の1件にまとめて記録する（手動修正の二重記録を防ぐ）
+                            st.session_state[f'_mods_logged_{current_pid}'] = mods_log_snapshot(mods)
+                            persist_project_mods()
+                            _flash(f"「{orig_it.item_name}」を分けて反映しました（合計 {int(base_total):,}円）。"
+                                   + ("雛形としても保存しました。" if save_tpl else ""))
+                            st.rerun()
+                if sk in andpad_mods and sa2.button("分ける前に戻す", key="andpad_split_reset"):
+                    amod_ = andpad_mods.pop(sk, None)
+                    # 合計を変えていたら見積の原価・見積単価も分ける前に戻す（その後ほかで変えていたら戻さない）
+                    res_ = revert_estimate_change(mods, amod_.get('est_change')) if isinstance(amod_, dict) else ''
+                    set_project_state('andpad_mods', andpad_mods)
+                    st.session_state.pop(pre_key, None)
+                    st.session_state[gen_key] = split_gen + 1
+                    for k in [k for k in list(st.session_state.keys())
+                              if k.startswith(("andpad_editor_", "editor_"))]:
+                        del st.session_state[k]
+                    st.session_state[f'_mods_logged_{current_pid}'] = mods_log_snapshot(mods)
+                    append_project_changelog(current_pid, '手動修正',
+                                             f"ANDPAD材工分離: {orig_it.item_name} を分ける前に戻しました"
+                                             + ("（見積の原価・見積単価も元に戻す）" if res_ == 'reverted' else ''))
+                    persist_project_mods()
+                    _flash(f"「{orig_it.item_name}」を分ける前に戻しました。"
+                           + ("見積の原価・見積単価も元に戻しました。" if res_ == 'reverted' else '')
+                           + ("見積の原価はその後変わっているため、そのままにしました。" if res_ == 'changed' else ''))
+                    st.rerun()
 
         with st.expander("ANDPAD貼り付け用（列ごとにコピー・合計行は含みません）", expanded=False):
             st.caption("各枠の右上のコピーボタンで列ごとにコピーできます。上の表に合わせて、明細行を開いていれば明細行、"
@@ -3831,6 +4969,7 @@ def main():
 
     # ===== タブ4: CADデータ確認 =====
     with tab4:
+        _render_assist_panel("cad", "CADデータ確認")
         st.markdown("#### CADデータ解析結果")
 
         col1, col2 = st.columns(2)
@@ -3908,6 +5047,7 @@ def main():
 
     # ===== 実績比較タブ =====
     with tab_actual:
+        _render_assist_panel("actual", "実績比較")
         st.markdown("#### 実績見積との比較")
         st.markdown(
             "実際に提出した見積書（Excel）を取り込むと、AI見積との差分を区分別・明細別に表示します。"
@@ -4744,6 +5884,7 @@ def main():
 
     # ===== 打合せ変更タブ =====
     with tab_meeting:
+        _render_assist_panel("meeting", "打合せ変更")
         st.markdown("#### 打合せによる変更の反映")
         st.markdown(
             "お客様との打合せ音声・提案書・議事録をアップすると、AIが「見積のどこが変わるか」を抽出します。"
@@ -4834,187 +5975,11 @@ def main():
                                     st.error(f"解析に失敗しました: {exc}")
 
                 # --- 変更案の確認・修正・承認 ---
-                proposals = get_project_state('ai_proposals')
-                if proposals:
-                    st.markdown("---")
-                    st.markdown(f"##### 抽出された変更案（{len(proposals)}件）— 内容を修正してから反映できます")
-                    conf_mark = {'high': '🟢 高', 'medium': '🟡 中', 'low': '🔴 低'}
-                    # 提案書由来の変更案は内容の偽装リスクがあるため初期チェックを
-                    # 付けない（音声指示のみ高確度を初期チェック）
-                    src_now = get_project_state('ai_proposals_src', '')
-                    default_check_ok = src_now.startswith('音声')
-                    if not default_check_ok:
-                        st.caption("⚠️ 書類から抽出した変更案です。内容をご確認のうえ、反映するものにチェックしてください。")
-                    st.caption(
-                        "読み取りが正しくない行は、品名・変更後の内容・金額を"
-                        "この表で直してから反映してください。"
-                        "金額が空欄（0円）の「追加」は見積の行にせず、打合せメモとして変更履歴にのみ記録します。")
-
-                    ctype_label = {'price': '単価変更', 'quantity': '数量変更',
-                                   'add': '追加', 'remove': '削除', 'spec': '仕様変更'}
-                    label_to_ctype = {v: k for k, v in ctype_label.items()}
-                    # 表（data_editor）を作り直すための世代番号。全て選択／全て解除や
-                    # 変更案の再抽出で +1 して、古い編集状態を引きずらないようにする
-                    editor_epoch = int(get_project_state('ai_proposals_epoch', 0) or 0)
-                    prop_rows = []
-                    for p in proposals:
-                        # 変更の種類ごとに数字の読み方を変える（仕様変更のサイズ数字を金額にしない）。
-                        # 金額は整数の『金額(円)』、数量は小数のまま『数量』に入れる（30.5m を 30 にしない）
-                        init_vals = proposal_table_values(p)
-                        prop_rows.append({
-                            '反映': (bool(p['apply']) if isinstance(p.get('apply'), bool)
-                                     else bool(default_check_ok and p.get('confidence') == 'high')),
-                            '工事種別': p.get('category', ''),
-                            '品名': p.get('item_name', ''),
-                            '変更の種類': ctype_label.get(p.get('change_type'), '仕様変更'),
-                            '変更後の内容': p.get('proposed', ''),
-                            '金額(円)': init_vals['金額(円)'],
-                            '数量': init_vals['数量'],
-                            '読み取り': conf_mark.get(p.get('confidence'), '⚪'),
-                            '根拠': p.get('reason', ''),
-                        })
-                    edited_props = st.data_editor(
-                        pd.DataFrame(prop_rows),
-                        key=f"prop_editor_{current_pid}_{len(proposals)}_{editor_epoch}",
-                        use_container_width=True, hide_index=True,
-                        column_config={
-                            '反映': st.column_config.CheckboxColumn('反映', width='small'),
-                            '変更の種類': st.column_config.SelectboxColumn(
-                                '変更の種類', options=list(ctype_label.values()), width='small'),
-                            '金額(円)': st.column_config.NumberColumn(
-                                '金額(円)', min_value=0, step=100, format='localized',
-                                help="単価変更・仕様変更・追加の金額。増減額（差額 +85,000円 など）は空欄のまま反映すると今の単価に足し引きします"),
-                            '数量': st.column_config.NumberColumn(
-                                '数量', min_value=0.0, step=0.01, format='%g', help="数量変更の数量（小数可）"),
-                            '読み取り': st.column_config.TextColumn('読み取り', width='small'),
-                            '根拠': st.column_config.TextColumn('根拠', width='large'),
-                        },
-                        disabled=['読み取り'],
-                    )
-                    # 反映チェックの一括操作（2026-08-04 ご指摘）。表で直した品名・金額などを
-                    # 変更案へ書き戻してから表を作り直すので、修正内容は失われない
-                    bulk_apply = None
-                    sel_c1, sel_c2, _sel_sp = st.columns([1, 1, 4])
-                    with sel_c1:
-                        if st.button("全て選択", key="btn_props_select_all"):
-                            bulk_apply = True
-                    with sel_c2:
-                        if st.button("全て解除", key="btn_props_clear_all"):
-                            bulk_apply = False
-                    if bulk_apply is not None:
-                        set_project_state('ai_proposals', merge_proposal_edits(
-                            proposals, edited_props.to_dict('records'), label_to_ctype,
-                            apply_all=bulk_apply))
-                        set_project_state('ai_proposals_epoch', editor_epoch + 1)
-                        st.rerun()
-
-                    checked = []
-                    for ri, row in enumerate(edited_props.to_dict('records')):
-                        if not row.get('反映'):
-                            continue
-                        # 数字の列を触っていなければ、直した内容・種類から読み直す（2026-11-12 反証）
-                        checked.append(proposal_from_row(proposals[ri] if ri < len(proposals) else {}, row,
-                                                         label_to_ctype))
-
-                    # 反映先: 元の見積を守るため、既定では変更見積（別プラン）を作る
-                    st.markdown("")
-                    to_new_plan = st.checkbox(
-                        "元の見積は変えず、変更見積（別プラン）を作成して反映する",
-                        value=True, key="props_to_new_plan",
-                        help="ONにすると現在の見積を複製した新しいプランに反映します。"
-                             "元の見積はそのまま残り、案件一覧のツリーで並べて比較できます。")
-                    plan_default = f"打合せ変更 {now_jst().strftime('%m/%d %H:%M')}"
-                    new_plan_name = st.text_input(
-                        "変更見積のプラン名", value=plan_default,
-                        key="props_plan_name") if to_new_plan else ""
-
-                    col_a, col_b = st.columns([1, 1])
-                    with col_a:
-                        if st.button(f"選択した{len(checked)}件を反映", type="primary",
-                                     disabled=not checked, key="btn_apply_props"):
-                            src = get_project_state('ai_proposals_src', 'AI変更')
-                            src_pid = current_pid
-
-                            # 金額のない「追加」は見積行にせず打合せメモへ回す
-                            to_apply, memos = [], []
-                            for p in checked:
-                                if p['change_type'] == 'add' and not proposal_value('add', p['proposed'], p['amount']):
-                                    memos.append(f"{p['item_name']}: {p['proposed'] or p['reason']}")
-                                else:
-                                    to_apply.append(p)
-
-                            # 反映先の決定（別プラン or 現在の見積）
-                            if to_new_plan:
-                                persist_project_mods()  # 現在の状態を保存してから複製
-                                target_pid = duplicate_project(
-                                    src_pid, st.session_state['projects'],
-                                    new_plan_name or plan_default)
-                                st.session_state['current_project'] = target_pid
-                                restore_project_to_session(target_pid)
-                                target_mods = st.session_state.get(f"proj_{target_pid}_mods")
-                                if not target_mods:
-                                    target_mods = {'overrides': {}, 'deleted': set(),
-                                                   'new_items': []}
-                                if isinstance(target_mods.get('deleted'), list):
-                                    target_mods['deleted'] = set(target_mods['deleted'])
-                            else:
-                                target_pid = src_pid
-                                target_mods = mods
-
-                            applied, failed, unread = [], [], []
-                            for p in to_apply:
-                                desc = _apply_ai_proposal(estimate_base, target_mods, p)
-                                if desc:
-                                    applied.append(desc)
-                                elif (p.get('change_type') in ('quantity', 'price')
-                                      and _find_estimate_item(estimate_base, p.get('category', ''), p.get('item_name', ''))):
-                                    # 明細は見つかったが、数字が読めなかった（2026-11-12 反証: 理由を出し分ける）
-                                    unread.append(f"{p.get('category', '')}/{p.get('item_name', '')}")
-                                else:
-                                    failed.append(f"{p.get('category', '')}/{p.get('item_name', '')}")
-
-                            if applied or memos:
-                                st.session_state[f"proj_{target_pid}_mods"] = target_mods
-                                # 変更履歴フックのスナップショットを先に更新し、
-                                # 「手動修正」としての二重記録を防いだうえで
-                                # 正しい種別（音声変更/提案書反映）で記録する
-                                snap = json.dumps(_convert_sets({
-                                    'overrides': target_mods.get('overrides', {}),
-                                    'deleted': target_mods.get('deleted', set()),
-                                    'new_items': target_mods.get('new_items', []),
-                                }), ensure_ascii=False, sort_keys=True)
-                                st.session_state[f'_mods_logged_{target_pid}'] = snap
-                                persist_project_mods()
-                                if applied:
-                                    append_project_changelog(
-                                        target_pid, src.split('（')[0], ' / '.join(applied[:10]))
-                                for memo in memos:
-                                    append_project_changelog(target_pid, '打合せメモ', memo)
-
-                            # 変更案は複製元・複製先の両方でクリアする
-                            st.session_state[f"proj_{src_pid}_ai_proposals"] = None
-                            st.session_state[f"proj_{src_pid}_ai_transcript"] = ''
-                            st.session_state[f"proj_{target_pid}_ai_proposals"] = None
-                            st.session_state[f"proj_{target_pid}_ai_transcript"] = ''
-                            if failed:
-                                _flash("対象の明細を特定できず反映できなかった変更: " + " / ".join(failed), "warning")
-                            if unread:
-                                _flash("数量・金額を読み取れず反映できなかった変更（表の『数量』『金額(円)』に入れてから反映してください）: "
-                                       + " / ".join(unread), "warning")
-                            if memos:
-                                _flash(f"金額のない{len(memos)}件は見積行にせず、打合せメモとして変更履歴に記録しました。", "info")
-                            if applied:
-                                where = (f"変更見積「{new_plan_name or plan_default}」"
-                                         if to_new_plan else "この見積")
-                                _flash(f"{len(applied)}件を{where}に反映しました（変更履歴に記録済み）。")
-                            st.rerun()
-                    with col_b:
-                        if st.button("変更案をクリア", key="btn_clear_props"):
-                            set_project_state('ai_proposals', None)
-                            st.rerun()
+                _render_proposals_review("", True)
 
     # ===== 設備設定タブ =====
     with tab_equip:
+        _render_assist_panel("equip", "設備設定")
         st.markdown("#### 住宅設備の設定")
         sub_sel, sub_master = st.tabs(["この案件の設備選択", "設備マスター編集（全案件共通）"])
 
@@ -5145,6 +6110,7 @@ def main():
     # ===== 変更履歴タブ =====
     # ===== マスタ・対応表タブ =====
     with tab_master:
+        _render_assist_panel("master", "マスタ・対応表")
         st.markdown("#### 単価マスタ・対応表の取込")
         st.caption("設計部の単価マスタを取り込むと、実績比較の「類似候補」がそのマスタの名称で拾われます。"
                    "対応表（図面表記 ⇔ 実績の名称）を取り込むと「同じ商品」辞書にまとめて登録できます。")
@@ -5218,6 +6184,7 @@ def main():
 
     # ===== PDF見積（検証）タブ =====
     with tab_pdf:
+        _render_assist_panel("pdf", "PDF見積（検証）")
         st.markdown("#### PDF図面から概算見積（検証）")
         st.caption("正の情報源は数量データTXTです。ここではPDF図面をAIが読み取り、同じ計算エンジンで概算して、"
                    "TXT由来の見積とどれだけ差が出るかを検証します。読めなかった数量は延床面積からの比率で補い、注意として表示します。")
@@ -5599,6 +6566,7 @@ def main():
                     st.error(str(exc))
 
     with tab_history:
+        _render_assist_panel("history", "変更履歴")
         st.markdown("#### 変更履歴")
         logs = load_project_changelog(current_pid)
         if not logs:
@@ -5616,6 +6584,7 @@ def main():
 
     # ===== フィードバックタブ =====
     with tab_fb:
+        _render_assist_panel("fb", "フィードバック")
         current_pid = st.session_state.get('current_project', '')
         current_pname = project_full_label(st.session_state['projects'].get(current_pid, {})) if current_pid else ''
 

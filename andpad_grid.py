@@ -8,18 +8,13 @@ from __future__ import annotations
 
 import math
 
+from andpad_converter import alloc_display_name, alloc_display_summary
+
 VENDOR_PREFIX = '■ '
 GRAND_TOTAL_LABEL = '■ 総合計'
 GRID_COLUMNS = ['発注先', '工事種別', '名称', '摘要', '数量', '単位', '合計金額', '材料費', '施工費']
 PASTE_COLUMNS = ['発注先', '名称', '合計金額', '材料費', '施工費']
-
-
-def _detail_summary(item, alloc) -> str:
-    """明細行の摘要（材工に分かれている明細は配分の補足を添える。従来の明細一覧と同じ）"""
-    s = item.summary or ''
-    if len(item.allocations) > 1 and alloc.note:
-        return f"{s}　※{alloc.note}" if s else f"※{alloc.note}"
-    return s
+SPLIT_COLUMNS = ['名称', '摘要', '発注先', '材料費', '施工費']   # 「明細を分ける」表の列（2026-11-28 ご指摘）
 
 
 def _qty_text(q) -> str:
@@ -57,8 +52,8 @@ def build_andpad_grid(budget, show_details: bool = True) -> tuple[list[dict], li
             continue
         for item, alloc in d['details']:
             rows.append({
-                '発注先': '', '工事種別': item.work_category, '名称': item.item_name,
-                '摘要': _detail_summary(item, alloc), '数量': _qty_text(item.quantity), '単位': item.unit or '',
+                '発注先': '', '工事種別': item.work_category, '名称': alloc_display_name(item, alloc),
+                '摘要': alloc_display_summary(item, alloc), '数量': _qty_text(item.quantity), '単位': item.unit or '',
                 '合計金額': int(alloc.amount),
                 '材料費': int(alloc.amount) if alloc.kind == '材' else 0,
                 '施工費': int(alloc.amount) if alloc.kind == '工' else 0,
@@ -74,7 +69,7 @@ def _int(v) -> int:
         f = float(v)
     except (TypeError, ValueError):
         return 0
-    return 0 if math.isnan(f) else int(round(f))
+    return 0 if (math.isnan(f) or math.isinf(f)) else int(round(f))
 
 
 def paste_columns(rows: list[dict], keys: list) -> dict[str, list[str]]:
@@ -151,13 +146,180 @@ def apply_grid_edits(records: list[dict], keys: list, budget=None) -> dict[int, 
     for rec, k in zip(records, keys):
         if k is None:
             continue
-        g_idx, _a_idx, kind, note, group_vendor = k
+        g_idx, a_idx, kind, note, group_vendor = k[:5]
         vendor = _row_vendor(rec.get('発注先'), group_vendor)
         mat = _int(rec.get('材料費'))
         lab = _int(rec.get('施工費'))
+        # 「明細を分ける」で分けた行は、その行の名称・摘要を引き継ぐ（表で金額を直しても行の名前が消えない）
+        extra = {}
+        if budget is not None:
+            try:
+                src = budget.items[g_idx].allocations[a_idx]
+            except (IndexError, TypeError):
+                src = None
+            if src is not None and getattr(src, 'name', ''):
+                extra = {'name': src.name, 'summary': src.summary or ''}
         allocs = out.setdefault(g_idx, [])
         if mat != 0:
-            allocs.append({'vendor': vendor, 'kind': '材', 'amount': mat, 'note': note if kind == '材' else ''})
+            allocs.append({'vendor': vendor, 'kind': '材', 'amount': mat, 'note': note if kind == '材' else '', **extra})
         if lab != 0:
-            allocs.append({'vendor': vendor, 'kind': '工', 'amount': lab, 'note': note if kind == '工' else ''})
+            allocs.append({'vendor': vendor, 'kind': '工', 'amount': lab, 'note': note if kind == '工' else '', **extra})
     return out
+
+
+# ===== 明細を分ける（2026-11-28 菰田様: 共通仮設工事は複数明細の合算なので、行を追加して合計を明細ごとに分けたい） =====
+
+# 別表（積算原価⇒工務予算振り分け方法）の「共通仮設工事」の内訳。(名称, 摘要, 発注先)。
+# 「敷地乗り入れ養生・安全対策追加分等」は明細そのもの（1行目）なので入れない
+KYOTSU_KASETSU_EXAMPLE = [
+    ('共通仮設工事', '電線等の保護ｶﾊﾞｰ費用　【中電】', '電気料金（中電）'),
+    ('共通仮設工事', '電線等の保護ｶﾊﾞｰ費用　【NTT】', 'NTT'),
+    ('安全対策費追加分', 'ベクセス', '仮設工事'),
+    ('仮設砕石', '', '仮設砕石'),
+    ('草根処分', '', '草根処分'),
+    ('乗入養生', 'トランスポートナカムラ', '仮設鉄板'),
+    ('乗入砕石', '基礎工事', '基礎工事'),
+    ('祭事費', '長竹道路', '地祭りﾃﾝﾄ'),
+]
+# 別表の例の金額（参考。物件ごとに違うので表には0円で入れ、画面に参考として出す）。(見出し, 金額)
+KYOTSU_KASETSU_EXAMPLE_AMOUNTS = [
+    ('中電（電線等の保護ｶﾊﾞｰ）', 67000), ('NTT（電線等の保護ｶﾊﾞｰ）', 60000),
+    ('敷地乗り入れ養生・安全対策追加分等', 186000), ('安全対策費追加分（ベクセス）', 47000),
+    ('仮設砕石', 75000), ('草根処分', 50000), ('乗入養生（仮設鉄板）', 179600),
+    ('乗入砕石（基礎工事）', 75000), ('祭事費（地祭りﾃﾝﾄ）', 20000),
+]
+
+
+def _text(v) -> str:
+    if v is None or (isinstance(v, float) and math.isnan(v)):
+        return ''
+    return str(v).strip()
+
+
+def split_editor_rows(item) -> list[dict]:
+    """「明細を分ける」表の初期行。今の配分を 名称・摘要・発注先 ごとに1行（材と工は同じ行の2列）"""
+    rows: list[dict] = []
+    index: dict[tuple, int] = {}
+    for a in item.allocations:
+        name = alloc_display_name(item, a)
+        summary = alloc_display_summary(item, a)
+        k = (name, summary, a.vendor)
+        if k not in index:
+            index[k] = len(rows)
+            rows.append({'名称': name, '摘要': summary, '発注先': a.vendor, '材料費': 0, '施工費': 0})
+        col = '材料費' if a.kind == '材' else '施工費'
+        rows[index[k]][col] += int(a.amount)
+    return rows
+
+
+def has_split_example(item) -> bool:
+    return '共通仮設工事' in (getattr(item, 'item_name', '') or '')
+
+
+def split_example_rows(item) -> list[dict]:
+    """別表の例から入れる行（共通仮設工事のみ）。今の行の後ろに、まだ無い内訳を0円で足す"""
+    if not has_split_example(item):
+        return []
+    rows = split_editor_rows(item)
+    have = {(r['名称'], r['摘要'], r['発注先']) for r in rows}
+    for name, summary, vendor in KYOTSU_KASETSU_EXAMPLE:
+        if (name, summary, vendor) not in have:
+            rows.append({'名称': name, '摘要': summary, '発注先': vendor, '材料費': 0, '施工費': 0})
+    return rows
+
+
+def template_rows(rows) -> list[dict]:
+    """雛形として保存・呼び出す行（列をそろえ、金額は整数、空行は捨てる）"""
+    out = []
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        row = {'名称': _text(r.get('名称')), '摘要': _text(r.get('摘要')), '発注先': _text(r.get('発注先')),
+               '材料費': max(0, _int(r.get('材料費'))), '施工費': max(0, _int(r.get('施工費')))}
+        if row['名称'] or row['発注先'] or row['材料費'] or row['施工費']:
+            out.append(row)
+    return out
+
+
+def split_adjust_target(rows, item) -> int:
+    """合計を元の金額に合わせるとき、差額を入れる行の番号。
+
+    元の明細と同じ名称の行 → 元の発注先の行 → 1行目 の順（元の明細の行を消して内訳だけ入れたとき、
+    差額を最初の内訳に足さない。2026-11-28 レビュー）
+    """
+    base = item.allocations[0] if getattr(item, 'allocations', None) else None
+    main_vendor = base.vendor if base else (item.work_category or '')
+    name0 = item.item_name or ''
+    clean = [r for r in rows or [] if isinstance(r, dict)]
+    for i, r in enumerate(clean):
+        if (_text(r.get('名称')) or name0) == name0:
+            return i
+    for i, r in enumerate(clean):
+        if _row_vendor(r.get('発注先'), main_vendor) == main_vendor:
+            return i
+    return 0
+
+
+def split_rows_fitted(rows, item, orig_total: int, fit_total: bool = True):
+    """「明細を分ける」表を整える。戻り値は (整えた行, エラー文 or None, 元の金額−入れた合計)。
+
+    - 名称が空なら明細の名称、発注先が空なら明細の主発注先（1つ目の配分）
+    - 金額は0以上の整数（数字でない・マイナスは0）
+    - fit_total=True なら差額を1行目で調整して合計を元の金額に合わせる（1行目がマイナスになるなら止める）
+    """
+    base = item.allocations[0] if getattr(item, 'allocations', None) else None
+    main_vendor = base.vendor if base else (item.work_category or '')
+    main_kind = base.kind if base else '材'
+    clean = []
+    for r in rows or []:
+        if not isinstance(r, dict):
+            continue
+        clean.append({'名称': _text(r.get('名称')) or (item.item_name or ''), '摘要': _text(r.get('摘要')),
+                      '発注先': _row_vendor(r.get('発注先'), main_vendor),
+                      '材料費': max(0, _int(r.get('材料費'))), '施工費': max(0, _int(r.get('施工費')))})
+    if int(orig_total) < 0:
+        return [], 'マイナスの明細（値引き・捻出など）は分けられません。', 0
+    if not clean:
+        return [], '行がありません。少なくとも1行入れてください。', int(orig_total)
+    entered = sum(c['材料費'] + c['施工費'] for c in clean)
+    diff = int(orig_total) - entered
+    if fit_total and diff != 0:
+        ti = split_adjust_target(rows, item)
+        ti = ti if ti < len(clean) else 0
+        tgt = clean[ti]
+        if diff > 0:
+            col = '施工費' if (tgt['施工費'] > 0 or (tgt['材料費'] == 0 and main_kind == '工')) else '材料費'
+            tgt[col] += diff
+        else:
+            # 減らすときは施工費 → 材料費 の順に吸収する（片方だけで足りなくても両方で足りれば止めない）
+            need = -diff
+            for col in ('施工費', '材料費'):
+                take = min(need, tgt[col])
+                tgt[col] -= take
+                need -= take
+            if need > 0:
+                return [], (f"差額を入れる行（{ti + 1}行目「{tgt['名称']}」）がマイナスになります"
+                            f"（入れた合計が元の金額より {-diff:,}円多い）。"
+                            "金額を見直すか、合計を入れた金額に変える方を選んでください。"), diff
+    if sum(c['材料費'] + c['施工費'] for c in clean) <= 0:
+        return [], '金額が入っていません。材料費か施工費に金額を入れてください。', diff
+    return clean, None, diff
+
+
+def fitted_rows_to_allocs(rows) -> list[dict]:
+    """整えた行 → 配分（材料費・施工費の両方に金額があれば同じ行で材・工の2配分。0円は配分にしない）"""
+    allocs = []
+    for c in rows:
+        for kind, col in (('材', '材料費'), ('工', '施工費')):
+            if c[col] > 0:
+                allocs.append({'vendor': c['発注先'], 'kind': kind, 'amount': int(c[col]), 'note': '',
+                               'name': c['名称'], 'summary': c['摘要']})
+    return allocs
+
+
+def split_rows_to_allocs(rows, item, orig_total: int, fit_total: bool = True):
+    """「明細を分ける」表 → 配分リスト。戻り値は (配分, エラー文 or None, 元の金額−入れた合計)"""
+    fitted, err, diff = split_rows_fitted(rows, item, orig_total, fit_total)
+    if err:
+        return [], err, diff
+    return fitted_rows_to_allocs(fitted), None, diff
