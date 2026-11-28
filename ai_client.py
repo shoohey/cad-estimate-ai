@@ -10,7 +10,8 @@ Streamlitアプリの3つのAI機能の基盤を提供する:
 設定 (環境変数 → Streamlit secrets の順で取得):
   - ANTHROPIC_API_KEY : テキスト解析用 (必須)
   - OPENAI_API_KEY    : Whisper文字起こし用 (任意)
-  - AI_MODEL          : 使用モデル (デフォルト 'claude-sonnet-4-6')
+  - AI_MODEL          : 使用モデル (デフォルト 'claude-sonnet-4-6'。PDF図面の読み取り以外)
+  - AI_PDF_MODEL      : PDF図面の読み取りに使うモデル (画面で選んだ値が優先。デフォルト 'claude-fable-5-2')
 
 依存: 標準ライブラリ + requests + pypdf + python-docx + openpyxl
 """
@@ -23,6 +24,7 @@ import json
 import math
 import os
 import re
+import time
 import unicodedata
 from typing import Any
 
@@ -37,9 +39,32 @@ OPENAI_TRANSCRIPTION_ENDPOINT = "https://api.openai.com/v1/audio/transcriptions"
 DEFAULT_MODEL = "claude-sonnet-4-6"
 WHISPER_MODEL = "whisper-1"
 
+# PDF図面の読み取りに使うモデル（2026-11-28 定例: 最上位モデルに切り替え、画面で切り替えられるようにする）。
+# 値: (表示名, 入力 $/100万トークン, 出力 $/100万トークン, 推論の深さ effort または None)
+PDF_MODELS: dict[str, tuple[str, float, float, str | None]] = {
+    "claude-fable-5-2": ("最上位（Claude Fable 5.2）", 8.0, 40.0, "high"),
+    "claude-opus-5-5": ("高精度（Claude Opus 5.5）", 4.0, 20.0, "high"),
+    "claude-sonnet-5-5": ("標準（Claude Sonnet 5.5）", 2.0, 10.0, None),
+    "claude-sonnet-4-6": ("従来（Claude Sonnet 4.6）", 3.0, 15.0, None),
+}
+DEFAULT_PDF_MODEL = "claude-fable-5-2"
+PDF_MAX_TOKENS = 32000   # 考える分（thinking）も出力の上限に含まれるため、テキスト用より大きくする
+USD_TO_JPY = 150.0       # 料金表示の目安に使う為替
+# 拒否（refusal）されたとき、同じ呼び出しの中で別のモデルに引き継ぐ（サーバー側のフォールバック）
+_FALLBACK_BETA = "server-side-fallback-2026-07-01"
+_FALLBACK_MODELS = {"claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5"}
+# 断られたときに代わりに答えるモデル（選択肢には出さない）。料金の目安と画面の表示に使う
+_OTHER_MODELS: dict[str, tuple[str, float, float]] = {
+    "claude-opus-4-8": ("Claude Opus 4.8", 5.0, 25.0),
+    "claude-opus-5": ("Claude Opus 5", 5.0, 25.0),
+}
+
 TEXT_TIMEOUT_SEC = 120   # テキスト解析 (Anthropic)
 AUDIO_TIMEOUT_SEC = 300  # 音声文字起こし (Whisper)
-PDF_TIMEOUT_SEC = 300    # PDF図面の数量抽出 (Anthropic・ページ数が多いと時間がかかる)
+PDF_TIMEOUT_SEC = 600    # PDF図面の数量抽出の合計の待ち時間 (Anthropic・ページ数が多い／上位モデルは考える分だけ時間がかかる)
+# 図面の読み取りは応答を少しずつ受け取る（stream）。無通信がこの秒数続いたら諦める（途中で ping が届く）
+PDF_STREAM_GAP_SEC = 120
+CONNECT_TIMEOUT_SEC = 30
 MAX_TOKENS = 8000
 
 # PDF document ブロックの上限 (Anthropic Messages API の制約)
@@ -115,7 +140,139 @@ def _get_model() -> str:
     return _get_secret("AI_MODEL") or DEFAULT_MODEL
 
 
-def _post_anthropic(system: str, content: Any, timeout: int = TEXT_TIMEOUT_SEC) -> str:
+def resolve_pdf_model(model: str | None = None) -> str:
+    """PDF読み取りに使うモデルID。画面で選んだ値 → 設定 AI_PDF_MODEL → 既定（最上位）の順。知らない値は既定にする"""
+    for cand in (model, _get_secret("AI_PDF_MODEL")):
+        if cand and str(cand).strip() in PDF_MODELS:
+            return str(cand).strip()
+    return DEFAULT_PDF_MODEL
+
+
+def pdf_model_label(model: str) -> str:
+    """画面に出すモデル名（料金は従来の Sonnet 4.6 を1とした倍率で添える）"""
+    if model not in PDF_MODELS:
+        return _OTHER_MODELS.get(model, (str(model or "不明なモデル"),))[0]
+    name, p_in, _p_out, _eff = PDF_MODELS[model]
+    base_in = PDF_MODELS["claude-sonnet-4-6"][1]
+    if model == "claude-sonnet-4-6":
+        return f"{name}・これまでの設定"
+    return f"{name}・料金は従来の約{p_in / base_in:.1f}倍"
+
+
+def _model_prices(model: str) -> tuple[float, float] | None:
+    if model in PDF_MODELS:
+        return PDF_MODELS[model][1], PDF_MODELS[model][2]
+    if model in _OTHER_MODELS:
+        return _OTHER_MODELS[model][1], _OTHER_MODELS[model][2]
+    return None
+
+
+def estimate_cost_jpy(model: str, input_tokens: int, output_tokens: int) -> float:
+    """使ったトークン数からの料金の目安（円）。知らないモデルは0"""
+    p_in, p_out = _model_prices(model) or (0.0, 0.0)
+    return (int(input_tokens or 0) * p_in + int(output_tokens or 0) * p_out) / 1_000_000 * USD_TO_JPY
+
+
+def served_model_note(usage: dict) -> str:
+    """読み取りに使ったモデルの表示。選んだモデルが断り、代わりのモデルが読んだときはそう書く"""
+    served = (usage or {}).get("model") or ""
+    requested = (usage or {}).get("requested_model") or served
+    if served and requested and served != requested:
+        return f"{pdf_model_label(served)}（{PDF_MODELS.get(requested, (requested,))[0]}が断ったため、代わりに読み取り）"
+    return pdf_model_label(served or requested)
+
+
+def _int0(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _usage_summary(resp_body: dict, requested_model: str) -> dict:
+    """応答の usage から、使ったトークン数と料金の目安を出す。
+
+    断られて別のモデルが引き受けたときは、usage の一番外側は最後の試行の分だけなので、
+    試行ごとの内訳（usage.iterations）を足し、それぞれのモデルの単価で計算する。単価を知らないモデルは選んだモデルの単価で見積もる。
+    """
+    usage = resp_body.get("usage") or {}
+    served = resp_body.get("model") or requested_model
+
+    def _in(u: dict) -> int:
+        return (_int0(u.get("input_tokens")) + _int0(u.get("cache_read_input_tokens"))
+                + _int0(u.get("cache_creation_input_tokens")))
+
+    iters = [it for it in (usage.get("iterations") or []) if isinstance(it, dict)]
+    if iters:
+        for it in iters:
+            if it.get("type") == "fallback_message" and it.get("model"):
+                served = it["model"]
+        parts = [(it.get("model") or requested_model, _in(it), _int0(it.get("output_tokens"))) for it in iters]
+    else:
+        parts = [(served, _in(usage), _int0(usage.get("output_tokens")))]
+    cost = sum(estimate_cost_jpy(m if _model_prices(m) else requested_model, i, o) for m, i, o in parts)
+    return {"model": served, "requested_model": requested_model,
+            "input_tokens": sum(p[1] for p in parts), "output_tokens": sum(p[2] for p in parts), "cost_jpy": cost}
+
+
+def _read_event_stream(resp: Any, acc: dict, deadline: float, total_sec: int) -> None:
+    """text/event-stream の応答を読み、まとめて返す応答と同じ形（model/content/stop_reason/usage）を acc に作る"""
+    resp.encoding = "utf-8"
+    blocks: dict[int, dict] = {}
+    finished = False
+    try:
+        for line in resp.iter_lines(decode_unicode=True):
+            if time.monotonic() > deadline:
+                raise AIClientError(
+                    f"AI解析がタイムアウトしました（合計{total_sec}秒）。図面のページを分けるか、時間をおいて再試行してください。")
+            if not line or not line.startswith("data:"):
+                continue
+            try:
+                ev = json.loads(line[5:].strip())
+            except json.JSONDecodeError:
+                continue
+            kind = ev.get("type")
+            if kind == "message_start":
+                msg = ev.get("message") or {}
+                acc["model"] = msg.get("model") or acc.get("model")
+                acc["usage"] = dict(msg.get("usage") or {})
+            elif kind == "content_block_start":
+                blocks[int(ev.get("index") or 0)] = dict(ev.get("content_block") or {})
+            elif kind == "content_block_delta":
+                delta = ev.get("delta") or {}
+                if delta.get("type") == "text_delta":
+                    blk = blocks.setdefault(int(ev.get("index") or 0), {"type": "text", "text": ""})
+                    blk["text"] = (blk.get("text") or "") + (delta.get("text") or "")
+            elif kind == "message_delta":
+                delta = ev.get("delta") or {}
+                if "stop_reason" in delta:
+                    acc["stop_reason"] = delta.get("stop_reason")
+                if delta.get("stop_details"):
+                    acc["stop_details"] = delta["stop_details"]
+                acc.setdefault("usage", {}).update(ev.get("usage") or {})
+            elif kind == "message_stop":
+                finished = True
+                break
+            elif kind == "error":
+                err = ev.get("error") or {}
+                raise AIClientError(
+                    f"AI解析APIが途中でエラーを返しました（{err.get('type') or '不明'}: {str(err.get('message') or '')[:200]}）。"
+                    "時間をおいて再試行してください（混み合っている場合があります）。")
+    except requests.RequestException as exc:
+        raise AIClientError(f"AIの応答の受け取りが途切れました（{exc}）。時間をおいて再試行してください。") from exc
+    finally:
+        acc["content"] = [blocks[i] for i in sorted(blocks)]
+        try:
+            resp.close()
+        except Exception:  # noqa: BLE001 - 閉じられなくても結果には影響しない
+            pass
+    if not finished:
+        raise AIClientError("AIの応答が途中で途切れました。時間をおいて再試行してください。")
+
+
+def _post_anthropic(system: str, content: Any, timeout: int = TEXT_TIMEOUT_SEC, *,
+                    model: str | None = None, max_tokens: int | None = None, effort: str | None = None,
+                    usage_out: dict | None = None, stream: bool = False) -> str:
     """Anthropic Messages API を requests 直呼びで実行し、応答テキストを返す。
 
     Args:
@@ -123,28 +280,56 @@ def _post_anthropic(system: str, content: Any, timeout: int = TEXT_TIMEOUT_SEC) 
         content: user メッセージの content。文字列、または content ブロックのリスト
             (PDF document ブロック + text ブロック等)。
         timeout: 読み取りタイムアウト秒。
+        model: 使うモデル（省略時は AI_MODEL か既定）。
+        max_tokens: 出力の上限（省略時は MAX_TOKENS）。
+        effort: 推論の深さ（output_config.effort。省略時は送らない＝モデルの既定）。
+        usage_out: 渡すと、使ったモデルとトークン数・料金の目安を書き込む（途中で失敗しても、受け取れた分は書く）。
+        stream: True で応答を少しずつ受け取る（図面の読み取り用）。合計の待ち時間は timeout 秒まで。
+            出力の上限で切れたときはエラーにし（壊れたJSONを読まない）、断られたときは別のモデルを勧める。
+            False（テキストの機能）は、上限で切れても読めたところまでを返す（これまでどおり）。
     """
     api_key = _get_secret("ANTHROPIC_API_KEY")
     if not api_key:
         raise AIClientError(
             "ANTHROPIC_API_KEY が設定されていません。環境変数または Streamlit secrets に設定してください。"
         )
+    use_model = model or _get_model()
+    body: dict[str, Any] = {
+        "model": use_model,
+        "max_tokens": int(max_tokens or MAX_TOKENS),
+        "system": system,
+        "messages": [{"role": "user", "content": content}],
+    }
+    headers = {
+        "x-api-key": api_key,
+        "anthropic-version": ANTHROPIC_VERSION,
+        "Content-Type": "application/json",
+    }
+    if effort:
+        body["output_config"] = {"effort": effort}
+    if use_model in _FALLBACK_MODELS:
+        # 安全側の判定で断られたとき、同じ呼び出しの中で別のモデルが続きを引き受ける
+        body["fallbacks"] = "default"
+        headers["anthropic-beta"] = _FALLBACK_BETA
+    if stream:
+        body["stream"] = True
+    started = time.monotonic()
     try:
-        resp = requests.post(
-            ANTHROPIC_ENDPOINT,
-            json={
-                "model": _get_model(),
-                "max_tokens": MAX_TOKENS,
-                "system": system,
-                "messages": [{"role": "user", "content": content}],
-            },
-            headers={
-                "x-api-key": api_key,
-                "anthropic-version": ANTHROPIC_VERSION,
-                "Content-Type": "application/json",
-            },
-            timeout=timeout,
-        )
+        if stream:
+            resp = requests.post(
+                ANTHROPIC_ENDPOINT,
+                json=body,
+                headers=headers,
+                timeout=(CONNECT_TIMEOUT_SEC, min(PDF_STREAM_GAP_SEC, timeout)),
+                stream=True,
+            )
+        else:
+            resp = requests.post(
+                ANTHROPIC_ENDPOINT,
+                json=body,
+                headers=headers,
+                timeout=timeout,
+            )
     except requests.Timeout as exc:
         raise AIClientError(
             f"AI解析がタイムアウトしました ({timeout}秒)。時間をおいて再試行してください。"
@@ -157,10 +342,32 @@ def _post_anthropic(system: str, content: Any, timeout: int = TEXT_TIMEOUT_SEC) 
             f"AI解析APIがエラーを返しました (HTTP {resp.status_code}): {resp.text[:300]}"
         )
 
-    body = resp.json()
+    resp_body: dict = {}
+    try:
+        content_type = str((getattr(resp, "headers", None) or {}).get("content-type", ""))
+        if stream and "text/event-stream" in content_type:
+            _read_event_stream(resp, resp_body, started + timeout, timeout)
+        else:
+            resp_body.update(resp.json())
+    finally:
+        if usage_out is not None and (resp_body.get("usage") or resp_body.get("model")):
+            usage_out.update(_usage_summary(resp_body, use_model))
+    stop_reason = resp_body.get("stop_reason")
+    if stop_reason == "refusal":
+        details = resp_body.get("stop_details") or {}
+        hint = "別のモデルに切り替えて再試行してください。" if stream else "内容を見直して再試行してください。"
+        raise AIClientError(
+            "AIがこの内容の処理を断りました"
+            f"（{details.get('category') or '理由不明'}）。{hint}"
+        )
+    if stop_reason == "max_tokens" and stream:
+        raise AIClientError(
+            f"AIの応答が上限（{body['max_tokens']:,}トークン）で途中で切れました。"
+            "図面のページを分けるか、別のモデルで再試行してください。"
+        )
     texts = [
         block.get("text", "")
-        for block in body.get("content", [])
+        for block in resp_body.get("content", [])
         if block.get("type") == "text"
     ]
     text = "".join(texts).strip()
@@ -369,6 +576,8 @@ def normalize_extraction(raw: Any) -> dict[str, Any]:
             "name": name,
             "floor": _to_text(r.get("floor")),
             "area_m2": _to_positive(r.get("area_m2")),
+            # 部屋の内周 m（巾木の長さに使う。2026-11-28 定例「巾木・内周が拾えない」）
+            "perimeter_m": _to_positive(r.get("perimeter_m")),
         })
 
     fittings: list[dict[str, Any]] = []
@@ -484,6 +693,9 @@ _PDF_EXTRACTION_SYSTEM = """\
 - 単位は 面積=m² (平方メートル)、長さ=m、建具寸法=mm に統一する。
   坪・帖 (畳) 表記しか無い場合は 1坪=3.3057m²、1帖=1.62m² で換算し、換算したことを notes に書く。
 - 延床面積・階別面積・建築面積は面積表 (求積表) の記載を最優先し、部屋面積の合計から求めた場合は notes に明記する。
+- 外周長・屋根面積・外壁面積・部屋の内周は、数値の記載が無くても図面の寸法線 (通り芯・外形寸法)・立面図の高さ・
+  屋根勾配から計算できる場合は計算して入れ、何から計算したかを notes に書く。寸法が読めず計算できないときだけ null にする。
+  (例: 外形 9,100×7,280 の総2階 → 1階外周長 32.76m。部屋 2,730×3,640 → 内周 12.74m)
 - バルコニー・ポーチ・小屋裏収納・吹抜など延床面積に算入しない部分は rooms に含めてよいが、floor_areas には含めない。
 - 建具は建具表があればそれに従い、無ければ平面図の記号から数える。同一仕様はまとめて count に本数を入れる。
 - 可動棚・カウンター・カップボード・ニッチ・枕棚パイプなどの造作・収納は built_ins に入れる（建具に含めない）。W・H・幅などの寸法は spec に書き、count には箇所数だけを入れる。
@@ -498,7 +710,8 @@ _PDF_EXTRACTION_SYSTEM = """\
   "floor_areas": {"1階": m², "2階": m²}  ※階別床面積。無い階は省略,
   "building_area_m2": 建築面積 m² (number | null),
   "perimeter_m": 1階外周長 m (number | null),
-  "rooms": [{"name": 部屋名, "floor": "1階" | "2階" | ..., "area_m2": number | null}],
+  "rooms": [{"name": 部屋名, "floor": "1階" | "2階" | ..., "area_m2": number | null,
+             "perimeter_m": 部屋の内周 m (number | null)}],
   "fittings": [{"kind": "窓" | "玄関ドア" | "勝手口" | "内部建具",
                 "name": 種類 (例 "引違い窓", "FIX窓", "縦すべり出し窓", "片開きドア", "片引き戸", "折戸"),
                 "width_mm": number | null, "height_mm": number | null,
@@ -742,7 +955,8 @@ def extract_text_from_upload(file_bytes: bytes, filename: str) -> str:
 
 
 def extract_quantities_from_pdf(pdf_bytes: bytes, filename: str,
-                                hints: str = "") -> dict:
+                                hints: str = "", model: str | None = None,
+                                usage_out: dict | None = None) -> dict:
     """PDF図面から概算見積に必要な数量をAIで読み取る (検証用)。
 
     PDF を Anthropic Messages API に document ブロックとして渡し、平面図・配置図・
@@ -753,6 +967,8 @@ def extract_quantities_from_pdf(pdf_bytes: bytes, filename: str,
         filename: 元ファイル名 (エラーメッセージとプロンプトに使う)。
         hints: 担当者からの補足 (任意。例: "2階建・延床は面積表の値を採用")。
             空でなければプロンプトに添える。
+        model: 使うモデル（PDF_MODELS のキー）。省略・不明なら resolve_pdf_model() の既定（最上位）。
+        usage_out: 渡すと {model, input_tokens, output_tokens, cost_jpy, calls} を書き込む（再試行分も合算）。
 
     Returns:
         dict: EXTRACTION_KEYS を全て持つ辞書。読み取れなかった値は None または空。
@@ -806,16 +1022,34 @@ def extract_quantities_from_pdf(pdf_bytes: bytes, filename: str,
     def _content(text: str) -> list[dict[str, Any]]:
         return [document_block, {"type": "text", "text": text}]
 
-    raw = _post_anthropic(_PDF_EXTRACTION_SYSTEM, _content(user_text), PDF_TIMEOUT_SEC)
+    use_model = resolve_pdf_model(model)
+    effort = PDF_MODELS[use_model][3]
+    total = {"model": use_model, "requested_model": use_model, "input_tokens": 0, "output_tokens": 0, "calls": 0}
+    total_cost = [0.0]
+
+    def _post(text: str) -> str:
+        one: dict = {}
+        try:
+            return _post_anthropic(_PDF_EXTRACTION_SYSTEM, _content(text), PDF_TIMEOUT_SEC,
+                                   model=use_model, max_tokens=PDF_MAX_TOKENS, effort=effort, usage_out=one,
+                                   stream=True)
+        finally:
+            if one:
+                total["model"] = one.get("model") or use_model
+                total["input_tokens"] += one.get("input_tokens", 0)
+                total["output_tokens"] += one.get("output_tokens", 0)
+                total["calls"] += 1
+                total_cost[0] += one.get("cost_jpy", 0.0)
+                if usage_out is not None:
+                    usage_out.update(total)
+                    usage_out["cost_jpy"] = round(total_cost[0], 1)
+
+    raw = _post(user_text)
     try:
         parsed = _parse_extraction_json(raw)
     except (json.JSONDecodeError, ValueError):
         # 1回だけ再試行 (より厳格な指示を追加)
-        raw = _post_anthropic(
-            _PDF_EXTRACTION_SYSTEM,
-            _content(user_text + _RETRY_INSTRUCTION_OBJECT),
-            PDF_TIMEOUT_SEC,
-        )
+        raw = _post(user_text + _RETRY_INSTRUCTION_OBJECT)
         try:
             parsed = _parse_extraction_json(raw)
         except (json.JSONDecodeError, ValueError) as exc:

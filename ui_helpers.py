@@ -180,6 +180,46 @@ def linked_order_price(old_estimate: Any, old_order: Any, new_estimate: Any,
     return int(round(new_est * ratio))
 
 
+
+def json_safe(obj):
+    """JSON（Supabase の jsonb）に入れられない値を直す: NaN・無限大 → None、set → 並べた list、tuple → list。
+
+    NaN が1つでも入ると案件データのクラウド保存が丸ごと失敗し、以降の保存が止まるため、
+    表の入力など由来がばらばらの値を保存するときに通す。
+    """
+    if type(obj).__module__ == 'numpy' and hasattr(obj, 'item'):   # 表の入力から来る numpy の数値
+        obj = obj.item()
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {str(k): json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [json_safe(v) for v in obj]
+    if isinstance(obj, set):
+        return sorted((json_safe(v) for v in obj), key=str)
+    return obj
+
+def zero_cost_added_rows(mods) -> list:
+    """追加行（new_items）のうち、見積単価がプラスで原価（発注単価）が0円の行を返す（行の dict そのもの）。
+
+    2026-11-28 定例「目標粗利率をやり直すと39.5%に戻る」: 佐々様邸は 8/29 に足した12行が原価0円のままで、
+    何もしない粗利率が39.5%になっていた。●33調整分など計算で出る明細（原価0円が仕様）は new_items に
+    入らないので対象外。見積0円・マイナスの行も対象外。
+    """
+    rows = []
+    for ni in (mods or {}).get('new_items') or []:
+        if not isinstance(ni, dict):
+            continue
+        try:
+            est = float(ni.get('estimate_price') or 0)
+            ord_ = float(ni.get('order_price') or 0)
+            qty = float(ni.get('quantity') or 0)
+        except (TypeError, ValueError):
+            continue
+        if est > 0 and qty > 0 and ord_ == 0:
+            rows.append(ni)
+    return rows
+
 _NUM = r'[0-9０-９]+(?:[.．,，][0-9０-９]+)*'
 _MM = r'\s*(?:mm|㎜|cm|㎝|ｍｍ|ｃｍ)(?![A-Za-z])'
 _METER_UNIT = r'\s*(?:[mｍ](?![mｍA-Za-z])|メートル)'

@@ -7,7 +7,7 @@ CAD数量データに存在しない数量（外壁面積・屋根面積・軒�
 import csv
 import math
 import os
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from cad_parser import (CADData, FittingData, LIVING_ROOMS, NON_LIVING_ROOMS,
                          WATER_ROOMS, ENTRANCE_ROOMS, BALCONY_ROOMS,
                          BATH_ROOMS, DOMA_ROOMS, NOOK_ROOMS, STORAGE_ROOMS,
@@ -134,6 +134,54 @@ class Estimate:
             return 0.0
         return self.total_profit / self.total_estimate_excl_tax
 
+
+
+def estimate_to_dict(estimate: Estimate) -> dict:
+    """見積を JSON に保存できる dict にする（案件データへの保存用。estimate_from_dict で戻す）"""
+    return asdict(estimate)
+
+
+def _coerce_fields(cls, raw: dict, skip: tuple = ()) -> dict:
+    """保存データの値を dataclass の型に合わせる（数値が文字列・None で保存されていても読む）。
+
+    知らないキーは無視する（保存後に項目が増減しても読める）。数値にできない値は ValueError。
+    """
+    out = {}
+    for f in fields(cls):
+        if f.name in skip or f.name not in raw:
+            continue
+        v = raw[f.name]
+        if f.type is int:
+            out[f.name] = 0 if v in (None, '') else int(round(float(v)))
+        elif f.type is float:
+            out[f.name] = 0.0 if v in (None, '') else float(v)
+        elif f.type is str:
+            out[f.name] = '' if v is None else str(v)
+        elif f.type is list:
+            out[f.name] = list(v) if isinstance(v, (list, tuple)) else []
+        else:
+            out[f.name] = v
+    return out
+
+
+def estimate_from_dict(data: dict) -> Estimate:
+    """estimate_to_dict の dict から見積を作り直す。知らないキーは無視し、形の崩れたものは ValueError"""
+    if not isinstance(data, dict):
+        raise ValueError("見積の形が違います")
+    cats = []
+    for c in data.get('categories') or []:
+        if not isinstance(c, dict):
+            raise ValueError("工事種別の形が違います")
+        items = []
+        for it in c.get('items') or []:
+            if not isinstance(it, dict):
+                raise ValueError("明細の形が違います")
+            vals = _coerce_fields(EstimateItem, it)
+            vals.setdefault('parent_no', 0)
+            vals.setdefault('child_no', 0)
+            items.append(EstimateItem(**vals))
+        cats.append(WorkCategory(items=items, **{'no': 0, 'name': '', **_coerce_fields(WorkCategory, c, ('items',))}))
+    return Estimate(categories=cats, **_coerce_fields(Estimate, data, ('categories',)))
 
 def load_unit_prices(csv_path: str) -> dict:
     """単価マスタCSVを読み込む"""

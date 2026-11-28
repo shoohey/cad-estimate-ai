@@ -413,8 +413,9 @@ class TestNormalizeExtraction:
         assert out["total_floor_area_m2"] == 105.3
         assert out["floor_areas"] == {"1階": 55.5}
         assert out["building_area_m2"] is None and out["perimeter_m"] is None
-        assert out["rooms"] == [{"name": "LDK", "floor": "1階", "area_m2": 30.0},
-                                {"name": "納戸", "floor": None, "area_m2": None}]
+        # 2026-11-28 定例で部屋の内周（perimeter_m・巾木に使う）を追加。読んでいなければ None
+        assert out["rooms"] == [{"name": "LDK", "floor": "1階", "area_m2": 30.0, "perimeter_m": None},
+                                {"name": "納戸", "floor": None, "area_m2": None, "perimeter_m": None}]
         assert out["fittings"] == [
             {"kind": "窓", "name": "引違い窓", "width_mm": 1650.0, "height_mm": 2000.0, "count": 2, "location": None},
             {"kind": None, "name": "片開き", "width_mm": None, "height_mm": None, "count": 1, "location": None},
@@ -509,10 +510,18 @@ class TestExtractQuantitiesFromPdf:
         assert call["url"] == ai_client.ANTHROPIC_ENDPOINT
         assert call["headers"]["anthropic-version"] == ai_client.ANTHROPIC_VERSION
         assert call["headers"]["x-api-key"] == "sk-test"
-        assert call["timeout"] == ai_client.PDF_TIMEOUT_SEC
+        # 2026-11-29 仕様変更: 図面は少しずつ受け取る（stream）。接続30秒・無通信120秒まで待ち、合計は PDF_TIMEOUT_SEC で打ち切る
+        assert call["timeout"] == (ai_client.CONNECT_TIMEOUT_SEC, ai_client.PDF_STREAM_GAP_SEC)
+        assert call["json"]["stream"] is True
         body = call["json"]
-        assert body["model"] == ai_client.DEFAULT_MODEL
-        assert body["max_tokens"] == ai_client.MAX_TOKENS
+        # 2026-11-28 定例: PDF図面の読み取りは最上位モデル（画面で切替可）。考える分を含めて出力上限を広げる。
+        # 断られたときは同じ呼び出しの中で別モデルに引き継ぐ（サーバー側フォールバック）
+        assert body["model"] == ai_client.DEFAULT_PDF_MODEL == "claude-fable-5-2"
+        assert body["max_tokens"] == ai_client.PDF_MAX_TOKENS
+        assert body["output_config"] == {"effort": "high"}
+        assert body["fallbacks"] == "default"
+        assert call["headers"]["anthropic-beta"] == "server-side-fallback-2026-07-01"
+        assert "thinking" not in body and "temperature" not in body
         assert "W2700" in body["system"] and "null" in body["system"]
         content = body["messages"][0]["content"]
         assert body["messages"][0]["role"] == "user"

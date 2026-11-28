@@ -86,6 +86,11 @@ RATIO_TO_TOTAL_FLOOR_AREA: dict[int, dict[str, float]] = {
 # 2階建で階別面積が読めない場合の 1階床面積 ÷ 延床面積 (同上・2階建5物件の平均)
 FLOOR1_SHARE_TWO_STORY = 0.5714
 
+# 部屋の内周 (部屋線周長 N000010) から巾木の長さ (N000130) を出す比率。開口 (建具) の分だけ短い。
+# 由来: calibration 8物件の「巾木長さ合計 ÷ 部屋線周長合計」の平均 (2026-11-28 実測、0.617〜0.719)。
+# derive_ratios_from_calibration()["baseboard_per_perimeter"] と一致することをテストで確かめる。
+BASEBOARD_PER_ROOM_PERIMETER = 0.6561
+
 # 玄関ドアの寸法が読めない場合の標準寸法 (m)。種類の判定 (玄関ドア=電気錠付セット) が
 # 単価マッチングに効くため、寸法未取得でも玄関ドアとして計上されるようにする
 DEFAULT_ENTRANCE_DOOR_W_M = 0.9
@@ -239,8 +244,12 @@ def derive_ratios_from_calibration(calib_dir: str | None = None) -> dict[str, An
     samples: dict[int, dict[str, list[float]]] = {
         1: {c: [] for c in ESTIMATED_AGG_NAMES}, 2: {c: [] for c in ESTIMATED_AGG_NAMES}}
     floor1_shares: list[float] = []
+    baseboard_ratios: list[float] = []
     for path in files:
         cad = load_cad_file(path)
+        perim = cad.sum_quantity("N000010")
+        if perim > 0:
+            baseboard_ratios.append(cad.sum_quantity("N000130") / perim)
         tfa = cad.total_floor_area()
         if tfa <= 0:
             continue
@@ -266,6 +275,7 @@ def derive_ratios_from_calibration(calib_dir: str | None = None) -> dict[str, An
         "files": [os.path.basename(f) for f in files],
         "by_stories": {s: {c: _stats(v) for c, v in codes.items()} for s, codes in samples.items()},
         "floor1_share_two_story": _stats(floor1_shares),
+        "baseboard_per_perimeter": _stats(baseboard_ratios),
     }
 
 
@@ -312,9 +322,22 @@ def _build_rooms(extracted: dict, warnings: list[str]) -> list[RoomData]:
         if area is None:
             area = 0.0
             no_area += 1
+        perimeter = _positive(entry.get("perimeter_m"), f"部屋「{name}」の内周", warnings)
         # N000001=床面積 / N000100=部屋面積 (estimate_calculator が参照する2コード)
-        rooms.append(RoomData(floor=floor, name=name,
-                              quantities={"N000001": area, "N000100": area}))
+        quantities = {"N000001": area, "N000100": area}
+        if perimeter is not None:
+            quantities["N000010"] = perimeter
+        rooms.append(RoomData(floor=floor, name=name, quantities=quantities))
+    # 巾木の長さ: 面積のある部屋すべての内周が読めたときだけ、内周×比率で入れる。
+    # 一部の部屋だけで入れると巾木が少なく出るため、そのときは計算エンジンの概算（延床の坪数×1.2本）に任せる
+    with_area = [r for r in rooms if r.quantities.get("N000001", 0) > 0]
+    if with_area and all("N000010" in r.quantities for r in with_area):
+        for r in with_area:
+            r.quantities["N000130"] = round(r.quantities["N000010"] * BASEBOARD_PER_ROOM_PERIMETER, 3)
+        warnings.append(f"巾木の長さは部屋の内周×{BASEBOARD_PER_ROOM_PERIMETER}（実績物件の平均。建具の開口分を除く）で計算しました")
+    elif with_area:
+        n_missing = sum(1 for r in with_area if "N000010" not in r.quantities)
+        warnings.append(f"部屋{n_missing}室は内周がPDFから読めないため、巾木は延床の坪数×1.2本で概算しました")
     if skipped:
         warnings.append(f"部屋一覧のうち{skipped}件は名称が無い・形式不正のため除外しました")
     if no_floor:

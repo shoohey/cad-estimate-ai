@@ -19,7 +19,7 @@ from openpyxl.utils import get_column_letter
 
 from cad_parser import load_cad_from_bytes, load_cad_file, CADData
 from estimate_calculator import (calculate_estimate, load_unit_prices, Estimate,
-                                  EstimateItem, miraie_standard_count)
+                                  EstimateItem, miraie_standard_count, estimate_to_dict, estimate_from_dict)
 from andpad_converter import (convert_to_andpad, ANDPADBudget,
                               ANDPADAllocation, vendor_sort_key, alloc_display_name, alloc_display_summary)
 from feedback_handler import submit_feedback as send_feedback_to_company, notify_feedback_status
@@ -39,7 +39,7 @@ from andpad_grid import (GRID_COLUMNS, PASTE_COLUMNS, build_andpad_grid, paste_c
                          split_rows_fitted, fitted_rows_to_allocs)
 from ui_helpers import (proposal_number,
                         project_display_label, project_full_label, merge_proposal_edits,
-                        parse_amount_jp, linked_order_price, linked_estimate_price, FB_STATUSES, FB_STATUS_FIXED,
+                        parse_amount_jp, linked_order_price, linked_estimate_price, zero_cost_added_rows, json_safe, FB_STATUSES, FB_STATUS_FIXED,
                         normalize_fb_status, fb_status_color, validate_fb_status_change,
                         apply_fb_status_change, ACTIVE_FB_STATUSES, fb_is_archived,
                         partition_feedbacks, fb_timeline_text, release_log_rows,
@@ -1350,6 +1350,24 @@ def mods_log_snapshot(mods: dict) -> str:
     }), ensure_ascii=False, sort_keys=True)
 
 
+def _cb_fix_zero_cost_rows(pid: str):
+    """「原価を粗利33%で入れる」: 原価0円の追加行に原価率67%の原価を入れる（on_click で次の実行の最初に動く）"""
+    mods = st.session_state.get(f"proj_{pid}_mods")
+    rows = zero_cost_added_rows(mods)
+    if not rows:
+        _flash("原価が0円の追加行はありません。", "info")
+        return
+    details = []
+    for ni in rows:
+        ni['order_price'] = linked_order_price(0, 0, int(ni.get('estimate_price') or 0))
+        details.append(f"{ni.get('name') or ''}（原価 0円 → {int(ni['order_price']):,}円）")
+    # 「手動修正」として二重に記録しないよう、変更履歴の差分の控えを先に進めてから記録する
+    st.session_state[f'_mods_logged_{pid}'] = mods_log_snapshot(mods)
+    append_project_changelog(pid, '見積修正', f"原価0円の追加行{len(rows)}件に原価を入れました（粗利33%・原価率67%）",
+                             " / ".join(details))
+    _flash(f"原価0円の追加行{len(rows)}件に原価を入れました（粗利33%・原価率67%）。")
+
+
 def _estimate_summary_json(estimate: Estimate) -> str:
     """AI解析用に現在の見積内容をJSON文字列化する"""
     data = []
@@ -1374,33 +1392,48 @@ def apply_profit_rate_adjustment(estimate: Estimate, target_rate: float) -> Esti
     current_est = sum(c.estimate_total for c in estimate.categories if c.no != 22)
     current_ord = sum(c.order_total for c in estimate.categories if c.no != 22)
 
-    if current_est == 0 or current_ord == 0:
+    if current_est <= 0 or current_ord <= 0:
         return estimate
 
-    # 目標粗利率を達成するための倍率を算出
-    # target_rate = (m * current_est - current_ord) / (m * current_est)
-    # → m = current_ord / (current_est * (1 - target_rate))
-    multiplier = current_ord / (current_est * (1 - target_rate))
+    has_mgmt = any(c.no == 22 for c in estimate.categories)
+    originals = [(item, item.estimate_price)
+                 for cat in estimate.categories if cat.no != 22 for item in cat.items]
 
-    for cat in estimate.categories:
-        if cat.no == 22:
-            continue
-        for item in cat.items:
-            item.estimate_price = int(item.estimate_price * multiplier)
+    def _recalc_mgmt():
+        for cat in estimate.categories:
+            if cat.no == 22:
+                mgmt_est = estimate.management_fee_estimate
+                mgmt_ord = estimate.management_fee_order
+                cat.items = [EstimateItem(
+                    parent_no=22, child_no=1,
+                    name="管理費", summary="小計×3%/2%", unit="式",
+                    quantity=1,
+                    estimate_price=mgmt_est, order_price=mgmt_ord,
+                    estimate_amount=mgmt_est, order_amount=mgmt_ord,
+                )]
+
+    def _scale(m: float):
+        for item, price in originals:
+            item.estimate_price = int(price * m)
             item.estimate_amount = int(item.quantity * item.estimate_price)
+        _recalc_mgmt()
 
-    # 管理費再計算
-    for cat in estimate.categories:
-        if cat.no == 22:
-            mgmt_est = estimate.management_fee_estimate
-            mgmt_ord = estimate.management_fee_order
-            cat.items = [EstimateItem(
-                parent_no=22, child_no=1,
-                name="管理費", summary="小計×3%/2%", unit="式",
-                quantity=1,
-                estimate_price=mgmt_est, order_price=mgmt_ord,
-                estimate_amount=mgmt_est, order_amount=mgmt_ord,
-            )]
+    # 管理費（見積=小計×3%・発注=小計×2%）を含めた全体で目標になる倍率を求める。
+    # 以前は管理費を外して倍率を出していたため、33%を適用しても33.6%になっていた（2026-11-28 定例）。
+    # 倍率で変わるのは見積側だけ（発注=原価は変えない）なので、発注の合計は管理費込みで先に決まる。
+    _recalc_mgmt()
+    total_ord = estimate.total_order_excl_tax
+    sub_est = sum(c.estimate_total for c in estimate.categories if c.no <= 21)
+    need_est = total_ord / (1 - target_rate)
+    multiplier = need_est / (current_est + (0.03 * sub_est if has_mgmt else 0))
+    _scale(multiplier)
+    # 単価の円未満切り捨て分を詰める（数回で表示の小数1桁まで一致する）
+    for _ in range(4):
+        actual = estimate.total_estimate_excl_tax
+        if actual <= 0 or abs(estimate.total_profit_rate - target_rate) < 0.0002:
+            break
+        multiplier *= need_est / actual
+        _scale(multiplier)
 
     return estimate
 
@@ -2419,6 +2452,56 @@ def save_andpad_split_library(lib: dict):
             _warn_cloud_error(exc)
 
 
+AI_SETTINGS_KEY = "ai_settings"   # AIの設定（全案件共通。PDF図面の読み取りモデルなど。2026-11-28 定例）
+
+
+def load_ai_settings() -> dict:
+    """AIの設定 {'pdf_model': str, 'updated_at': str} を読む（無ければ空）"""
+    if '_ai_settings' in st.session_state:
+        return st.session_state['_ai_settings']
+    result = None
+    if _cloud_ok():
+        try:
+            result = cloud_store.get(AI_SETTINGS_KEY)
+        except cloud_store.CloudStoreError as exc:
+            _warn_cloud_error(exc)
+    if result is None:
+        path = os.path.join(PROJECTS_DIR, "ai_settings.json")
+        if os.path.exists(path):
+            with open(path, 'r', encoding='utf-8') as f:
+                result = json.load(f)
+    result = result if isinstance(result, dict) else {}
+    st.session_state['_ai_settings'] = result
+    return result
+
+
+def save_ai_settings(settings: dict):
+    """AIの設定を保存（ローカル＋クラウド）"""
+    path = os.path.join(PROJECTS_DIR, "ai_settings.json")
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(settings, f, ensure_ascii=False, indent=2)
+    st.session_state['_ai_settings'] = settings
+    if _cloud_ok():
+        try:
+            cloud_store.put(AI_SETTINGS_KEY, settings)
+        except cloud_store.CloudStoreError as exc:
+            _warn_cloud_error(exc)
+
+
+def _cb_save_pdf_model():
+    """PDF読み取りのモデルを選び直したら、全案件共通の設定として保存する"""
+    import ai_client   # app.py では ai_client を main の中で読み込んでいるため、ここでも読み込む
+    chosen = st.session_state.get('pdf_model_select')
+    if chosen not in ai_client.PDF_MODELS:
+        return
+    settings = dict(load_ai_settings())
+    if settings.get('pdf_model') == chosen:
+        return
+    settings.update({'pdf_model': chosen, 'updated_at': now_jst().strftime('%Y-%m-%d %H:%M')})
+    save_ai_settings(settings)
+    _flash(f"図面の読み取りに使うモデルを「{ai_client.PDF_MODELS[chosen][0]}」にしました（全案件共通）。")
+
+
 DESIGN_MASTER_KEY = "design_price_master"   # 設計部の単価マスタ（類似候補の語彙に使う）
 
 
@@ -2655,6 +2738,77 @@ def set_project_state(key: str, value):
     st.session_state[proj_key] = value
 
 
+_PDF_STATE_KEYS = ('pdf_extracted', 'pdf_estimate')
+
+
+def _pdf_state_payload(proj_id: str) -> dict:
+    """PDF見積（検証）の読み取り結果と概算を、保存する形にする（表の作業用の控え editor_base は保存しない）"""
+    out = {}
+    pdf_ex = st.session_state.get(f"proj_{proj_id}_pdf_extracted")
+    if pdf_ex:
+        out['pdf_extracted'] = json_safe({k: v for k, v in pdf_ex.items() if k != 'editor_base'})
+    pdf_pe = st.session_state.get(f"proj_{proj_id}_pdf_estimate")
+    if pdf_pe and pdf_pe.get('est') is not None:
+        if pdf_pe.get('est_saved') is None:
+            pdf_pe['est_saved'] = estimate_to_dict(pdf_pe['est'])
+        out['pdf_estimate'] = json_safe({**{k: v for k, v in pdf_pe.items() if k not in ('est', 'est_saved')},
+                                         'est': pdf_pe['est_saved']})
+    return out
+
+
+def _pdf_state_sig(payload: dict) -> str:
+    return hashlib.sha1(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+                        .encode('utf-8')).hexdigest()
+
+
+def _stored_pdf_state(proj_id: str) -> dict | None:
+    """いま保存されているPDFの読み取り・概算（同じサーバーの別の画面が保存した分を含む）。読めなければ None"""
+    path = os.path.join(PROJECTS_DIR, f"{proj_id}_data.json")
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding='utf-8') as f:
+            stored = json.load(f)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(stored, dict):
+        return None
+    return {k: stored[k] for k in _PDF_STATE_KEYS if k in stored}
+
+
+def _hydrate_pdf_state(proj_id: str, data: dict) -> None:
+    """保存データから PDF見積（検証）の状態を画面に戻す。形の崩れたものは読まずに、作り直してもらう"""
+    ex = data.get('pdf_extracted')
+    ex_ok = None
+    if isinstance(ex, dict):
+        raw = ex.get('raw') if isinstance(ex.get('raw'), dict) else None
+        cur = ex.get('data') if isinstance(ex.get('data'), dict) else None
+        if raw is not None or cur is not None:
+            ex_ok = {**ex, 'raw': raw if raw is not None else cur, 'data': cur if cur is not None else raw,
+                     'file': str(ex.get('file') or '（ファイル名なし）')}
+    if ex is not None and ex_ok is None:
+        _flash("保存していたPDFの読み取り結果を読み込めませんでした。もう一度読み取ってください。", "warning")
+    st.session_state[f"proj_{proj_id}_pdf_extracted"] = ex_ok
+    pe_saved = data.get('pdf_estimate')
+    pe_ok = None
+    if pe_saved is not None:
+        try:
+            if not isinstance(pe_saved, dict) or not isinstance(pe_saved.get('est'), dict):
+                raise ValueError("概算の形が違います")
+            pe_ok = {**{k: v for k, v in pe_saved.items() if k != 'est'},
+                     'est': estimate_from_dict(pe_saved['est']), 'est_saved': pe_saved['est']}
+            pe_ok['file'] = str(pe_ok.get('file') or '')
+        except Exception as exc:  # noqa: BLE001 - 形の違う古いデータで起動のたびに落ちないようにする
+            pe_ok = None
+            _flash(f"保存していたPDF由来の概算を読み込めませんでした（{exc}）。もう一度作成してください。", "warning")
+    st.session_state[f"proj_{proj_id}_pdf_estimate"] = pe_ok
+    # この画面が持っている状態の印と、取り込んだ保存分の印。
+    # 画面の状態が印から変わっていなければ、保存のときに他の画面の保存分を上書きしない
+    st.session_state[f"_pdf_sig_{proj_id}"] = _pdf_state_sig(_pdf_state_payload(proj_id))
+    st.session_state[f"_pdf_stored_sig_{proj_id}"] = _pdf_state_sig(
+        {k: data[k] for k in _PDF_STATE_KEYS if k in data})
+
+
 def persist_project_mods():
     """現在の案件の修正データをファイルに永続化"""
     proj_id = st.session_state.get('current_project', '')
@@ -2696,7 +2850,26 @@ def persist_project_mods():
     equipment = get_project_state('equipment')
     if equipment:
         data['equipment'] = equipment
+    # PDF見積（検証）の読み取り結果と概算も残す。画面の中だけに持っていたため、閉じると消えていた
+    # （2026-11-28 定例「作成した見積書が画面を閉じると消える」）。
+    # この画面で変えていないときは、保存済みのもの（同じ案件を開いている別の画面が読み取った分）を残し、
+    # 画面にもそれを出す。開いたままの古い画面の自動保存で、料金をかけた読み取りが消えていた（2026-11-29 反証）
+    sig_key, stored_key = f"_pdf_sig_{proj_id}", f"_pdf_stored_sig_{proj_id}"
+    pdf_payload = _pdf_state_payload(proj_id)
+    pdf_sig = _pdf_state_sig(pdf_payload)
+    if st.session_state.get(sig_key) == pdf_sig:
+        stored = _stored_pdf_state(proj_id)
+        if stored is not None:
+            stored_sig = _pdf_state_sig(stored)
+            if stored_sig != pdf_sig and stored_sig != st.session_state.get(stored_key):
+                _hydrate_pdf_state(proj_id, stored)      # 新しい保存分を画面に出す（1回だけ）
+                pdf_payload = _pdf_state_payload(proj_id)
+            if _pdf_state_sig(pdf_payload) != stored_sig:
+                pdf_payload = stored   # 読み込めなかった分も、消さずに残す
+    data.update(pdf_payload)
     save_project_data(proj_id, data)
+    st.session_state[sig_key] = _pdf_state_sig(_pdf_state_payload(proj_id))
+    st.session_state[stored_key] = _pdf_state_sig(pdf_payload)
 
     # 手動修正の変更履歴（前回rerun時とのmods差分を記録）
     if 'mods' in data:
@@ -2828,6 +3001,7 @@ def restore_project_to_session(proj_id: str):
             st.session_state[f"proj_{proj_id}_{opt_key}"] = data[opt_key]
     if 'equipment' in data:
         st.session_state[f"proj_{proj_id}_equipment"] = data['equipment']
+    _hydrate_pdf_state(proj_id, data)
     # CADデータ復元
     cad = load_cad_for_project(proj_id)
     if cad:
@@ -3175,7 +3349,7 @@ def main():
             st.caption("💾 データ保存: クラウド永続化 有効")
         else:
             st.caption("⚠️ データ保存: 一時保存（再起動で消える場合があります）")
-        st.caption("build 2026-11-28.2")
+        st.caption("build 2026-11-29.1")
 
     # 単価マスタ読み込み
     csv_path = os.path.join(base_dir, "tankamaster_updated.csv")
@@ -4018,16 +4192,31 @@ def main():
             '<div class="info-box">目標粗利率を設定すると、元の見積単価の比率を維持しつつ全体の粗利率が目標値になるよう一律調整します。</div>',
             unsafe_allow_html=True,
         )
+        zero_cost_rows = zero_cost_added_rows(get_project_state('mods'))
+        if zero_cost_rows:
+            zc_total = sum(int(float(ni.get('quantity') or 0) * float(ni.get('estimate_price') or 0))
+                           for ni in zero_cost_rows)
+            zc_names = "、".join(str(ni.get('name') or '') for ni in zero_cost_rows[:5])
+            st.warning(f"原価が0円の追加行が{len(zero_cost_rows)}件あります（見積 {zc_total:,}円 分: {zc_names}"
+                       f"{' ほか' if len(zero_cost_rows) > 5 else ''}）。原価0円の分だけ粗利率が高く出ています。"
+                       "ボタンで原価を粗利33%（原価率67%）で入れられます。原価が分かる行は「既存項目の修正」で直してください。")
+            st.button(f"原価を粗利33%で入れる（{len(zero_cost_rows)}件）", key="fix_zero_cost_rows",
+                      on_click=_cb_fix_zero_cost_rows, args=(current_pid,))
         adj_col1, adj_col2, adj_col3 = st.columns([2, 1, 1], gap="medium")
         with adj_col1:
             current_rate = get_project_state('target_profit_rate')
             default_val = current_rate if current_rate is not None else round(rate, 1)
+            default_val = min(max(float(default_val), 5.0), 50.0)
+            # スライダーは案件（プラン）ごと・適用中の目標ごとに別の部品にする。
+            # 全案件で1つのキーだと、プラン切替やリセットのあとも前に動かした値が残り、
+            # そのまま「適用」すると別の値が掛かっていた（2026-11-28 定例「やり直すと39.5%に戻る」）
+            slider_sig = (f"{current_rate:g}" if current_rate is not None else f"none{round(rate, 1):g}")
             target_rate = st.slider(
                 "目標粗利率 (%)",
                 min_value=5.0, max_value=50.0,
                 value=default_val,
                 step=0.5,
-                key="profit_rate_slider",
+                key=f"profit_rate_slider_{hashlib.md5(str(current_pid).encode('utf-8')).hexdigest()[:8]}_{slider_sig}",
             )
         with adj_col2:
             if st.button("粗利率を適用", type="primary", use_container_width=True):
@@ -4384,8 +4573,15 @@ def main():
                 ni_ep = st.number_input("見積単価（円）", value=0, min_value=0)
             with col2:
                 ni_op = st.number_input("発注単価（円）", value=0, min_value=0)
+            st.caption("発注単価を0のまま追加すると、粗利33%（原価率67%）の原価で入れます。"
+                       "原価0円だと粗利率が高く出るため（2026-11-28 定例）。")
             if st.form_submit_button("項目を追加"):
                 if ni_name:
+                    ni_order = int(ni_op)
+                    if ni_order == 0 and int(ni_ep) > 0:
+                        ni_order = linked_order_price(0, 0, int(ni_ep))
+                        _flash(f"「{ni_name}」を追加しました。発注単価が0円だったため、原価 {ni_order:,}円"
+                               "（粗利33%）で入れました。", "info")
                     mods['new_items'].append({
                         'cat_no': int(ni_cat.split(".")[0]),
                         'name': ni_name,
@@ -4393,7 +4589,7 @@ def main():
                         'quantity': ni_qty,
                         'unit': ni_unit,
                         'estimate_price': ni_ep,
-                        'order_price': ni_op,
+                        'order_price': ni_order,
                     })
                     st.rerun()
 
@@ -6101,35 +6297,58 @@ def main():
         pdf_caps = ai_client.ai_capabilities()
         if not pdf_caps.get('text'):
             st.info("ANTHROPIC_API_KEY が未設定のため、図面の読み取りは利用できません。")
+        pdf_model = ai_client.resolve_pdf_model(load_ai_settings().get('pdf_model'))
+        model_ids = list(ai_client.PDF_MODELS)
+        if 'pdf_model_select' not in st.session_state or st.session_state['pdf_model_select'] not in model_ids:
+            st.session_state['pdf_model_select'] = pdf_model
+        st.selectbox("図面の読み取りに使うAIモデル（全案件共通）", model_ids, key="pdf_model_select",
+                     format_func=ai_client.pdf_model_label, on_change=_cb_save_pdf_model)
+        pdf_model = st.session_state['pdf_model_select']
+        st.caption("上のモデルほど図面を細かく読みますが、時間と料金がかかります（最上位は1回に数分かかることがあります）。"
+                   "上位のモデルは考える分の出力が増えるため、実際の料金は倍率より少し高くなります。"
+                   "読み取りのたびに、実際にかかった料金の目安を表示します。")
         up_pdf = st.file_uploader("図面PDF（平面図・配置図・立面図・建具表など）", type=['pdf'], key="pdf_est_upload")
         pdf_hints = st.text_area(
             "AI読み取りのヒント（例: 吹抜あり／1階の土間が広い）。見積に項目を足すときは、下の「パターン」で選んでください",
             key="pdf_hints", height=70)
         if up_pdf is not None and st.button("図面を読み取る（AI）", key="btn_pdf_extract", type="primary",
                                             disabled=not pdf_caps.get('text')):
+            pdf_usage: dict = {}
             try:
-                with st.spinner("図面を読み取り中（1〜2分かかることがあります）..."):
+                with st.spinner(f"図面を読み取り中（{ai_client.PDF_MODELS[pdf_model][0]}。数分かかることがあります）..."):
                     extracted = ai_client.extract_quantities_from_pdf(up_pdf.getvalue(), up_pdf.name,
-                                                                      hints=pdf_hints or "")
+                                                                      hints=pdf_hints or "", model=pdf_model,
+                                                                      usage_out=pdf_usage)
                 prev_ex = get_project_state('pdf_extracted') or {}
                 # 読み取り結果は案件ごとに持つ。読み直すたびに番号を変え、前回の画面入力を引き継がない
                 set_project_state('pdf_extracted', {
                     'file': up_pdf.name, 'raw': extracted, 'data': copy.deepcopy(extracted),
-                    'seq': int(prev_ex.get('seq', 0) or 0) + 1})
+                    'seq': int(prev_ex.get('seq', 0) or 0) + 1, 'usage': pdf_usage,
+                    'read_at': now_jst().strftime('%Y-%m-%d %H:%M')})
                 set_project_state('pdf_estimate', None)
+                persist_project_mods()   # 読み取りは料金がかかるので、すぐ保存する
                 st.rerun()
             except Exception as exc:  # noqa: BLE001
-                st.error(f"読み取りに失敗しました: {exc}")
+                cost_note = (f"（このときの料金の目安: 約{pdf_usage.get('cost_jpy', 0):,.0f}円）"
+                             if pdf_usage.get('calls') else "")
+                st.error(f"読み取りに失敗しました: {exc}{cost_note}")
         ex = get_project_state('pdf_extracted')
         if ex:
             # 表と入力欄にはAIの元の読み取り結果を入れ続け、直した値は ex['data'] にだけ保存する。
             # 直した値を表の入力に戻すと表のIDが変わり、続けて直した内容が1回おきに消えていた（2026-11-12 監査）
             raw = ex.get('raw') or ex.get('data') or {}
-            st.markdown(f"##### 読み取り結果（{ex['file']}）　確度: {raw.get('confidence') or '-'}")
+            ex_file = str(ex.get('file') or '（ファイル名なし）')
+            st.markdown(f"##### 読み取り結果（{ex_file}）　確度: {raw.get('confidence') or '-'}")
+            usage = ex.get('usage') or {}
+            if usage.get('calls'):
+                used = ai_client.served_model_note(usage)
+                st.caption(f"読み取り: {ex.get('read_at') or '-'}／モデル: {used}／"
+                           f"入力 {int(usage.get('input_tokens') or 0):,}・出力 {int(usage.get('output_tokens') or 0):,} トークン"
+                           f"／料金の目安 約{float(usage.get('cost_jpy') or 0):,.1f}円（1ドル{ai_client.USD_TO_JPY:.0f}円で計算）")
             st.caption("読み取りが違っていればここで直してください。直した値で概算を作成します。"
                        "0 のままの欄は延床面積からの比率で推定します（部屋・建具は行の追加・削除もできます）。")
             pdf_key = f"{hashlib.md5(str(current_pid).encode('utf-8')).hexdigest()[:8]}_{int(ex.get('seq', 0) or 0)}"
-            file_key = re.sub(r'[^0-9A-Za-z_]+', '_', ex['file'])
+            file_key = re.sub(r'[^0-9A-Za-z_]+', '_', ex_file)
 
             def _num(v) -> float:
                 try:
@@ -6140,6 +6359,7 @@ def main():
             # 入力欄の初期値は「直した値」（ex['data']）。別の案件を開いている間に入力欄の状態が消えても、
             # 戻ったときに直した値で作り直す（2026-11-12 反証）
             cur = ex.get('data') or raw
+            prev_data_json = json.dumps(json_safe(ex.get('data')), sort_keys=True, ensure_ascii=False, default=str)
             # 階の表記は計算エンジンと同じ正規化（一階→1階、地下1階→B1階）を使う。
             # 『1・2階合計』『中2階』『延床』のような1つの階でないものは足し込まない
             cur_fa, fa_skipped = pdf_floor_areas(cur.get('floor_areas') if isinstance(cur.get('floor_areas'), dict) else {})
@@ -6185,10 +6405,12 @@ def main():
             with pc1:
                 st.markdown("**部屋**")
                 rooms_df = pd.DataFrame(_editor_rows('rooms', f"{pdf_key}_pdf_rooms_{file_key}"),
-                                        columns=['name', 'floor', 'area_m2'])
+                                        columns=['name', 'floor', 'area_m2', 'perimeter_m'])
                 ed_rooms = st.data_editor(rooms_df, num_rows="dynamic", use_container_width=True, hide_index=True,
                                           height=260, key=f"{pdf_key}_pdf_rooms_{file_key}",
-                                          column_config={'name': '部屋名', 'floor': '階', 'area_m2': st.column_config.NumberColumn('面積(㎡)', format='%.2f')})
+                                          column_config={'name': '部屋名', 'floor': '階', 'area_m2': st.column_config.NumberColumn('面積(㎡)', format='%.2f'),
+                                                         'perimeter_m': st.column_config.NumberColumn('内周(m)', format='%.2f',
+                                                                                                      help='巾木の長さに使います（全部の部屋に入っているときだけ）')})
             with pc2:
                 st.markdown("**建具**")
                 fit_df = pd.DataFrame(_editor_rows('fittings', f"{pdf_key}_pdf_fit_{file_key}"),
@@ -6227,6 +6449,9 @@ def main():
             data['built_ins'] = built_ins
             ex['data'] = data
             set_project_state('pdf_extracted', ex)
+            # 自動保存は実行の最初に走るため、ここで直した値はその場で保存する（直してすぐ閉じても残す）
+            if json.dumps(json_safe(data), sort_keys=True, ensure_ascii=False, default=str) != prev_data_json:
+                persist_project_mods()
             bi_vocab = design_vocabulary(load_design_master().get('rows') or []) or tanka_master_rows(csv_path)
             bi_items = []
             cat_pairs_case = [(c.no, c.name) for c in estimate_base.categories]
@@ -6341,13 +6566,13 @@ def main():
                     if pdf_new_items:
                         pdf_est = apply_modifications(
                             pdf_est, {'overrides': {}, 'deleted': set(), 'new_items': pdf_new_items})
-                    set_project_state('pdf_estimate', {'file': ex['file'], 'est': pdf_est, 'warnings': pdf_warns,
+                    set_project_state('pdf_estimate', {'file': ex_file, 'est': pdf_est, 'warnings': pdf_warns,
                                                        'candidates': candidates, 'sig': data_sig})
                     st.rerun()
                 except Exception as exc:  # noqa: BLE001
                     st.error(f"見積の作成に失敗しました: {exc}")
             pe = get_project_state('pdf_estimate')
-            if pe and pe.get('file') == ex['file']:
+            if pe and pe.get('file') == ex_file:
                 if pe.get('sig') != data_sig:
                     st.warning("読み取り結果を修正したため、下の概算は修正前の値で作ったものです。"
                                "「この読み取りで概算見積を作成（検証）」をもう一度押してください。")
@@ -6430,7 +6655,7 @@ def main():
                         else:
                             lib_p = load_hidden_patterns()
                             lib_p.append(hidden_items.pattern_from_candidates(
-                                pat_name.strip(), f"{ex['file']} の判定から作成",
+                                pat_name.strip(), f"{ex_file} の判定から作成",
                                 [c for c in cands if c['key'] in need_keys], now_jst().strftime('%Y-%m-%d %H:%M')))
                             save_hidden_patterns(lib_p)
                             _flash(f"パターン「{pat_name.strip()}」を作成しました（{len(need_keys)}項目）。")
